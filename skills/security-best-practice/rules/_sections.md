@@ -16,10 +16,10 @@ Defines the organization and priority of security best practice rules.
    Token generation, cookie flags (`__Host-`/`__Secure-`, `Partitioned`), session lifecycle, fixation prevention, freshness (sudo mode), JWT pitfalls.
 
 4. **Input Validation** (`input-`)
-   SQL/NoSQL injection, XSS, header injection, SSRF, open redirect, request body schema.
+   SQL/NoSQL injection, XSS, header injection, SSRF, open redirect, request body schema, client-chosen filter/sort fields, exact identifier comparison.
 
-5. **OAuth 2.0 / OIDC** (`oauth-`)
-   Authorization Code + PKCE, `state`/`nonce`, redirect-URI allow-listing, account-linking pre-takeover defense.
+5. **OAuth 2.0 / OIDC / SAML** (`oauth-`)
+   Authorization Code + PKCE, `state`/`nonce`, redirect-URI allow-listing, fail-closed ID-token and userinfo checks, account-linking pre-takeover defense, token-endpoint order and grant revocation, device-code approval, SAML service-provider checks.
 
 6. **MFA, TOTP, Passkeys / WebAuthn** (`mfa-`)
    Factor enrollment, recovery codes, step-up, passkey verification, TOTP replay prevention.

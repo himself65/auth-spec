@@ -19,7 +19,7 @@ Passwordless authentication via emailed one-time links.
 - Body: `{ email, callbackUrl? }` (canonicalize the email through the shared helper — NFKC, trim, lowercase — before any lookup; see `references/pitfalls/email-case-normalization.md`)
 - Generate a crypto-random token (min 32 bytes, URL-safe base64)
 - Store the SHA-256 hash of the token with 15-minute expiry — the raw token exists only inside the emailed link
-- Send email with link: `{callbackUrl}?token={token}` (or a default callback)
+- Send email with link: `{callbackUrl}?token={token}` (or a default callback), in the background: a slow or failed send is logged and never changes the response
 - Return 200 (always — do not reveal whether email exists)
 - Rate limit: max 3 requests per email per 15 minutes
 
@@ -27,9 +27,10 @@ Passwordless authentication via emailed one-time links.
 - Body: `{ token }`
 - Hash the presented token (SHA-256) and look up by `tokenHash`; verify not expired
 - **Consume atomically** (conditional delete gated on affected rows — see `references/pitfalls/single-use-token-race.md`); concurrent redemptions of the same link must mint at most one session
-- If consumed and no User exists for this email: create User + Account (providerId: "magic-link") with `emailVerified = true`, create Session, return session token + user
-- If consumed and a User already exists with `emailVerified = false` **and has proven no other identifier** (`phoneVerified` false): that row may have been planted by someone who never proved control of the address — claim and strip it in one transaction (see `references/pitfalls/pre-account-hijack-strip.md`), then create Account (providerId: "magic-link") + Session. If it already carries a verified phone it is an established account, not a plant: return the generic 401 and let the owner attach the address from an authenticated session
-- If consumed and a User already exists with `emailVerified = true`: this is the proven owner — do not strip, leave every Account, Passkey and TwoFactor row intact; upsert this feature's Account on `(providerId, accountId)`, create Session, return session token + user
+- If consumed and no User exists for this email: create User + Account (providerId: "magic-link", accountId: the user's id, not the address, which can change hands) with `emailVerified = true`
+- If consumed and a User already exists with `emailVerified = false` **and has proven no other identifier** (`phoneVerified` false): that row may have been planted by someone who never proved control of the address — claim and strip it in one transaction (see `references/pitfalls/pre-account-hijack-strip.md`), then create Account (providerId: "magic-link"). If it already carries a verified phone it is an established account, not a plant: return the generic 401 and let the owner attach the address from an authenticated session
+- If consumed and a User already exists with `emailVerified = true`: this is the proven owner — do not strip, leave every Account, Passkey and TwoFactor row intact; upsert this feature's Account on `(providerId, accountId)`
+- Every branch that resolved a user finishes with `completeSignIn(userId, 'magic-link')` and returns what it returns: session token + user, or a 2FA challenge when the user has 2FA enabled — holding the mailbox is one factor (`references/features/two-factor.md`). It also refuses a banned or disabled account. Never insert a Session here
 - If invalid or expired: return 401 with generic error
 
 ## Implementation Rules
@@ -42,7 +43,7 @@ Passwordless authentication via emailed one-time links.
 - Do not reveal in error messages whether the email exists
 - On successful verification, resolve the User through the shared sign-up gate in `SKILL.md`'s Implementation Rules rather than inserting one here; if it permits a new account, create User + Account (providerId: "magic-link") with `emailVerified = true`
 - Never send to, resolve, or create against a synthesized placeholder address (`*.placeholder.invalid`, see `references/features/phone-number.md`) — treat a request for one as a no-op that still returns the generic success response
-- If the User already exists and is still unverified, use the single-transaction claim-and-strip of `references/pitfalls/pre-account-hijack-strip.md` — nothing that predates this proof (password, passkey, session) may survive it. That strip deletes every Account row, so create this feature's own Account (providerId: "magic-link") after it and before minting the Session. On an already-verified row no strip runs and the Account may already exist — upsert on `(providerId, accountId)` rather than blind-inserting, or the second passwordless sign-in violates the unique constraint
+- If the User already exists and is still unverified, use the single-transaction claim-and-strip of `references/pitfalls/pre-account-hijack-strip.md` — nothing that predates this proof (password, passkey, session) may survive it. That strip deletes every Account row, so create this feature's own Account (providerId: "magic-link") after it and before `completeSignIn`. On an already-verified row no strip runs and the Account may already exist — upsert on `(providerId, accountId)` rather than blind-inserting, or the second passwordless sign-in violates the unique constraint
 - The callback URL should be validated against an allowlist to prevent open redirect
 
 ## Best Practices (Industry Consensus)
@@ -79,4 +80,4 @@ Derived from Slack, Supabase, Auth.js/NextAuth, and OWASP guidelines.
 
 ### Cross-Device Support
 
-- Magic links should work even if opened in a different browser or device than the one that initiated the request. Achieve this with **stateless verification**: the token alone (not a session cookie) must be sufficient to complete sign-in. Bind the token to the email, not to a browser session.
+- Magic links should work even if opened in a different browser or device than the one that initiated the request. Achieve this with **stateless verification**: the token alone (not a session cookie) must be sufficient to prove the first factor. Bind the token to the email, not to a browser session.

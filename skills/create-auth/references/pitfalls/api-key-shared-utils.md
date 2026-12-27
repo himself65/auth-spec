@@ -1,6 +1,6 @@
 # Pitfall: API key hash/generation must not be duplicated
 
-The API key feature has two consumers of the hash function: the key management endpoints (create) and the authentication middleware (verify). If the hash function is copy-pasted into both files, they can drift — e.g., one gets updated to a new algorithm while the other doesn't, silently breaking authentication.
+The API key feature has two consumers of the hash function: the key management endpoints (create, rotate) and the authentication middleware (verify). If the hash function is copy-pasted into both files, they can drift — e.g., one gets updated to a new algorithm while the other doesn't, silently breaking authentication.
 
 Extract all shared logic into a single utility module:
 

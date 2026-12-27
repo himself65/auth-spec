@@ -21,14 +21,14 @@ KVCache {
 ```
 
 - **`get(key)`** — Returns the stored value, or `null` if the key doesn't exist or has expired.
-- **`set(key, value, ttlSeconds)`** — Stores the value with a TTL. If the key already exists, overwrites it and resets the TTL. A `ttlSeconds` of `0` means no expiration (use sparingly).
+- **`set(key, value, ttlSeconds)`** — Stores the value with a TTL, overwriting any existing entry and its TTL. There is no "forever". A `ttlSeconds` that is `<= 0` means the value is already dead: **delete the key** and store nothing. A non-finite value is a caller bug: throw, and store nothing. This matters because callers compute TTLs: `floor((expiresAt - now) / 1000)` on a session with 300 ms left is `0`, and a store that reads `0` as "no expiry" makes that entry permanent (better-auth fixed this in two places: #12323, #12931). Round a positive remainder **up** to a whole second, and keep the real deadline inside the value so the reader checks it whatever the backend does.
 - **`delete(key)`** — Removes the key immediately. No-op if the key doesn't exist.
 - **`getAndDelete(key)`** — Returns the stored value and removes it, in **one** operation; `null` if absent or expired. This is how a single-use value kept in the cache whose presented form *is* the key (a WebAuthn challenge, a short-lived OAuth `state`, a hashed magic-link token) is consumed: two concurrent callers get at most one non-`null` answer. `get` followed by `delete` is the find-then-consume race in `references/pitfalls/single-use-token-race.md`. A low-entropy code keyed by its *target* is consumed with it only after the code matched — see that pitfall for the ordering.
-- **`increment(key, ttlSeconds)`** — Atomically adds one to the integer counter at `key` and returns the new value. The TTL is applied **only when the key is created** (the call that returns `1`); later increments leave the existing expiry alone, so a window closes when it was opened, not `ttlSeconds` after the last hit. An expired key counts as absent and restarts at `1`. `ttlSeconds` must be `> 0` here — `0` is not "forever" for a counter (Redis `EXPIRE key 0` deletes the key, a database `now() + 0` is already expired); reject it. This is how attempt caps, lockout counters and rate-limit buckets are bumped — the caller decides on the returned value, so check-and-increment is a single step and a burst of concurrent requests cannot all pass the same stale count.
+- **`increment(key, ttlSeconds)`** — Atomically adds one to the integer counter at `key` and returns the new value. The TTL is applied **only when the key is created** (the call that returns `1`); later increments leave the existing expiry alone, so a window closes when it was opened, not `ttlSeconds` after the last hit. An expired key counts as absent and restarts at `1`. `ttlSeconds` must be finite and `> 0` here — a dead counter counts nothing (Redis `EXPIRE key 0` deletes the key, a database `now() + 0` is already expired), so throw. **It returns a real integer: convert in the adapter** (`Number(row.value)`, `int(...)`) and throw if the result is not a positive integer. The SQL below returns text, and drivers hand back `bigint` as a string too (node-postgres does); left as `"6"`, the rate limiter's integer check reads it as a corrupt store and **fails open on every request**, while in-memory tests keep passing. This is how attempt caps, lockout counters and rate-limit buckets are bumped — the caller decides on the returned value, so check-and-increment is a single step and a burst of concurrent requests cannot all pass the same stale count.
 
 The two atomic operations exist because a plain `get`/`set` cache cannot express "consume once" or "count concurrently"; better-auth 1.7 made the equivalents mandatory for the same reason — `getAndDelete` and `increment` on secondary storage, a single `consume` on custom rate-limit stores, `incrementOne`/`consumeOne` on database adapters — and dropped support for `get`/`set`-shaped rate-limit stores.
 
-Values are always strings (the counter is exposed as a number but may be stored as a string). Callers serialize/deserialize as needed (e.g., `JSON.stringify` for structured data). This keeps the interface minimal and avoids type complexity across languages.
+Values are always strings (a counter may be stored as one, but `increment` returns a number). Callers serialize/deserialize as needed (e.g., `JSON.stringify` for structured data). This keeps the interface minimal and avoids type complexity across languages.
 
 ## Storage Backends
 
@@ -39,6 +39,7 @@ Use a language-native map/dictionary with TTL tracking. This is the zero-depende
 **Implementation pattern:**
 - Store entries as `{ value: string, expiresAt: number }` (epoch milliseconds)
 - On `get`, check `expiresAt` against current time — return `null` if expired
+- On `set`, a `ttlSeconds <= 0` deletes the entry
 - `getAndDelete`: read the entry, delete it, return the value (or `null` if absent/expired) — one critical section
 - `increment`: if the entry is absent or expired, create `{ value: "1", expiresAt: now + ttl }` and return `1`; otherwise parse, add one, store, and return the new count **without touching `expiresAt`** — one critical section
 - Lazy cleanup: don't bother with background timers or sweeps. Expired entries get cleaned up on the next `get`/`set`/`getAndDelete`/`increment` for the same key. For long-running servers, optionally sweep every N minutes to prevent unbounded memory growth.
@@ -61,11 +62,13 @@ Use a dedicated table in the project's existing database. Good for multi-instanc
 | value     | string   | not null             |
 | expiresAt | datetime | not null (indexed)   |
 
+On MySQL, MariaDB and SQL Server give `key` a binary collation (`utf8mb4_0900_bin`, `utf8mb4_nopad_bin`, `Latin1_General_100_BIN2`): their usual defaults ignore case, so two different keys would share one row. PostgreSQL and SQLite compare exactly by default.
+
 **Implementation pattern:**
 - `get`: SELECT where key matches AND expiresAt > now. Return `null` if no row.
-- `set`: UPSERT (insert or update on conflict) with the new value and expiresAt.
+- `set`: UPSERT (insert or update on conflict) with the new value and expiresAt; `ttlSeconds <= 0` is a DELETE instead.
 - `delete`: DELETE where key matches.
-- `getAndDelete`: one statement — `DELETE FROM kv_entry WHERE key = $1 AND expires_at > now() RETURNING value`. No row back means absent, expired, or already consumed by a concurrent caller; all three are `null`.
+- `getAndDelete`: one statement — `DELETE FROM kv_entry WHERE key = $1 AND expires_at > now() RETURNING value`. No row back means absent, expired, or already consumed by a concurrent caller; all three are `null`. MySQL has no `RETURNING`: `SELECT value … FOR UPDATE`, then `DELETE`, in one transaction on one connection.
 - `increment`: one statement — an upsert whose conflict branch adds one only while the row is live, and restarts otherwise:
   ```sql
   INSERT INTO kv_entry (key, value, expires_at) VALUES ($1, '1', now() + $2 * interval '1 second')
@@ -74,7 +77,16 @@ Use a dedicated table in the project's existing database. Good for multi-instanc
     expires_at = CASE WHEN kv_entry.expires_at > now() THEN kv_entry.expires_at ELSE now() + $2 * interval '1 second' END
   RETURNING value;
   ```
-  Under READ COMMITTED the database serializes concurrent upserts on the primary key and re-evaluates the conflicting row on its latest version, so every caller sees a distinct count (at REPEATABLE READ / SERIALIZABLE the loser gets a serialization failure and retries). Adapt the syntax to the engine — MySQL has no `RETURNING`; use `ON DUPLICATE KEY UPDATE value = LAST_INSERT_ID(…)` and read `LAST_INSERT_ID()` in the same round trip, and quote `key`, which is reserved there. The shape — single statement, TTL preserved on the live branch — is what matters.
+  Under READ COMMITTED the database serializes concurrent upserts on the primary key and re-evaluates the conflicting row on its latest version, so every caller sees a distinct count (at REPEATABLE READ / SERIALIZABLE the loser gets a serialization failure and retries). Convert the returned text to an integer before handing it back.
+
+  On MySQL, set the value on **every** branch and read it from the driver's result for this same statement (`insertId` / `lastInsertId`). Parameters are (key, ttl, ttl); `key` is a reserved word there, hence the quotes:
+  ```sql
+  INSERT INTO kv_entry (`key`, value, expires_at) VALUES (?, LAST_INSERT_ID(1), NOW() + INTERVAL ? SECOND)
+  ON DUPLICATE KEY UPDATE
+    value      = IF(expires_at > NOW(), LAST_INSERT_ID(value + 1), LAST_INSERT_ID(1)),
+    expires_at = IF(expires_at > NOW(), expires_at, NOW() + INTERVAL ? SECOND);
+  ```
+  Keep `value` before `expires_at`: MySQL applies the assignments left to right. With only the conflict branch wrapped, the first hit on a new key returns whatever the connection last held — another key's count, or `0`. Never fetch it with a separate `SELECT LAST_INSERT_ID()` through a pool, which may run on another connection. The same goes for auto-increment row ids, where the wrong value is another user's row (better-auth GHSA-48c2-w96j-mv3m).
 - **Cleanup**: Periodically delete rows where `expiresAt < now`. This can be a cron job, a platform-guaranteed background task (`waitUntil` / a queue), or done lazily on write operations (e.g., delete expired rows in the same transaction as the upsert, but only every Nth write to avoid overhead). Don't leave the sweep as a bare unawaited promise on the request path — on serverless the instance is frozen once the response returns and the sweep never runs, letting the table grow without bound. Await it when no guaranteed background mechanism is configured. Correctness never depends on the sweep (`get` already filters on `expiresAt > now`); only storage growth does.
 
 **Tradeoffs:**
@@ -89,17 +101,26 @@ Allow the user to provide their own implementation — typically Redis, Memcache
 **Pattern:** Accept a configuration object that implements all five operations. The user wires it up to their preferred backend. `getAndDelete` and `increment` must be genuinely atomic on that backend — a wrapper that fakes them with two round trips reintroduces the race the interface exists to remove.
 
 ```
-// Pseudocode — adapt to language idioms
+// node-redis shown; adapt to your client. Option names matter: node-redis ignores a
+// lowercase `ex` (the Upstash spelling) without an error, and the key then never expires.
 const INCR = `local v = redis.call("INCR", KEYS[1])
 if v == 1 then redis.call("EXPIRE", KEYS[1], ARGV[1]) end
 return v`;  // TTL only on creation; a Lua script keeps INCR + EXPIRE atomic across clients
 
 createKVCache({
   get: async (key) => await redis.get(key),
-  set: async (key, value, ttl) => await redis.set(key, value, { ex: ttl }),
+  set: async (key, value, ttl) => {
+    if (!Number.isFinite(ttl)) throw new TypeError("ttl must be finite");
+    if (ttl <= 0) await redis.del(key);
+    else await redis.set(key, value, { EX: Math.ceil(ttl) });
+  },
   delete: async (key) => await redis.del(key),
   getAndDelete: async (key) => await redis.getDel(key),          // GETDEL, Redis ≥ 6.2
-  increment: async (key, ttl) => Number(await redis.eval(INCR, { keys: [key], arguments: [String(ttl)] })),
+  increment: async (key, ttl) => {
+    // check first: a failed EXPIRE does not undo the INCR, and that counter would never expire
+    if (!Number.isFinite(ttl) || ttl <= 0) throw new TypeError("ttl must be finite and > 0");
+    return Number(await redis.eval(INCR, { keys: [key], arguments: [String(Math.ceil(ttl))] }));
+  },
 })
 ```
 
@@ -109,23 +130,33 @@ On Redis ≥ 7.0 the script can be replaced by `INCR` followed by `EXPIRE key tt
 
 Prefix every key by its purpose. This is a **security boundary**, not tidiness: a store shared by features whose presented value *is* the key lets a secret minted by one flow be redeemed by another — better-auth GHSA-965c-763c-88jm turned an OAuth `state` into a Magic Link sign-in as any user (see `references/pitfalls/cross-purpose-token-confusion.md`). The consumer builds the full key from its own constant prefix; never accept a prefix, or a whole key, from the request.
 
+A key never contains a raw bearer secret, only `sha256(secret)`: keys are stored in plaintext and show up in slow logs, `MONITOR` output and error messages.
+
 | Feature         | Key pattern                          | Example                          |
 |-----------------|--------------------------------------|----------------------------------|
-| Rate limiting   | `rl:{endpoint}:{identifier}:{windowStart}` | `rl:sign-in:192.168.1.1:user@ex.com:1755550800` (bumped with `increment`) |
+| Rate limiting   | `rl:{endpoint}:{identifier}:{windowStart}` | `rl:sign-in:id:user@ex.com:1755550800` (bumped with `increment`) |
 | OTP attempts    | `otp-attempt:{target}`               | `otp-attempt:user@example.com` (bumped with `increment`) |
-| Email verify    | `email-verify:{sha256(token)}`       | `email-verify:9f86d0…` (keyed by the token's hash, never the raw token; the lookup and the consume are one `getAndDelete`) |
+| Email verify    | `email-verify:{sha256(token)}`       | `email-verify:9f86d0…` (the lookup and the consume are one `getAndDelete`) |
 | Lockout         | `lockout:{identifier}`               | `lockout:192.168.1.1` (bumped with `increment`) |
-| Passkey challenge | `passkey-challenge:{challenge}`    | consumed with `getAndDelete`, keyed on the challenge echoed in `clientDataJSON` |
-| OAuth state     | `oauth-state:{state}`                | consumed with `getAndDelete`; the stored record names the provider (`security-best-practice/rules/oauth-oidc.md`) |
+| Passkey challenge | `passkey-challenge:{ceremony}:{challenge}` (`registration` / `authentication`) | consumed with `getAndDelete`, keyed on the challenge echoed in `clientDataJSON` |
+| OAuth state     | `oauth-state:{sha256(state)}`        | consumed with `getAndDelete`; the stored record names the provider (`security-best-practice/rules/oauth-oidc.md`) |
+| Session (only if KV holds sessions) | `session:{sha256(token)}`, `sessions-revoked-before:{userId}` | see the revoke-all rule below |
 
 Features are responsible for constructing their own keys. The KV cache itself is agnostic to the key format.
 
 ## Implementation Rules
 
 - **Always async.** Even the in-memory backend should use async signatures for interface consistency — it lets users swap backends without changing callsites.
-- **TTL is mandatory on `set`.** There is no "store forever" default. Callers must specify a TTL. This prevents accidental memory/storage leaks.
+- **TTL is mandatory on `set`.** Callers must specify one, and no value of it means "forever" (see the interface above).
 - **Values are strings.** Serialize complex data with `JSON.stringify` / equivalent. Don't add generics or type parameters to the interface — keep it dead simple.
 - **A value that comes back unparseable is not a value.** Entries can be truncated by an eviction, overwritten by other tooling, or hold the literal string `"null"` — which is truthy, so a `if (value)` guard passes it through, and `JSON.parse("null")` then yields `null`. Guard every deserialize: a parse failure, a `null`, or a wrong-shaped result must be handled as the feature's failure case (see **Graceful degradation** below), never allowed to throw out of the caller or flow onward as real data.
+- **Log the prefix, not the key.** On a store failure log the operation, the key's constant prefix (`increment rl:sign-out`) and the error's name and code — never the full key, the value, or the client's error object as-is. Some KV clients attach the failed command with its arguments, and ORMs put the SQL and bound params in the message, so one timeout can print live session tokens and email addresses (better-auth #12969, #12317). Strip them in the single module that wraps the store.
+- **If KV is the session authority, or is read without the database, revoke-all needs a per-user marker, not only a list of tokens to delete.** A `sessions:{userId}` index is read-modify-write, so concurrent sign-ins drop tokens from it, and a dropped session survives "sign out everywhere" and a password reset (better-auth GHSA-fvxx-76fc-893x). Two forms:
+  - *Cutoff.* First write `sessions-revoked-before:{userId}` = now, never moving it back, with a TTL at least as long as the longest session you issue (remember-me and impersonation included). Then delete the listed entries. Every read rejects `createdAt < cutoff`. Keep `createdAt` in the cached value in milliseconds, and take both times from one clock (the store's). A cutoff alone misses a sign-in still verifying the *old* password during a reset, because its session is created after the cutoff.
+  - *`sessionEpoch`*, an integer on User, which closes that gap and needs no clock. Sign-in reads it together with the credential and stamps that value on the session, revoke-all increments it in the same transaction as the password or ban write, and every read rejects a session whose stamp differs from the current value (to skip that read, mirror the value under its own key with a TTL of a minute at most, rewritten by the revocation after its commit; on a miss read User and fill with the store's set-if-absent, `SET … NX` or `ON CONFLICT DO NOTHING`, never the plain `set`: a slow reader would put the old epoch back and revive every revoked session).
+  - *Keeping the current session* ("sign out other devices", password change): it predates the marker, so with a cutoff mint a replacement after writing it (copying `authenticatedAt`) and return the new token; with an epoch re-stamp the kept session.
+
+  If the session table is read on every request, one `DELETE … WHERE user_id = $1` is enough and none of this is needed.
 - **One segment shape per key prefix.** Key segments are user-controlled (emails, IPs, user IDs), so a prefix that holds an IP for one caller and an email for another collides — an attacker who registers the username `192.168.1.1` then shares a victim IP's `lockout:` counter, and can drain or reset it. Fix one shape per prefix, or hash the variable segment. A charset allow-list is the wrong tool here: the key patterns above legitimately contain `@`, `.`, and `:`.
 - **Never enumerate the keyspace.** The interface has no list-by-prefix on purpose. A maintenance sweep or test-only `clear()` in a backend adapter must page with a cursor (Redis `SCAN`, never `KEYS`) and escape `* ? [ ] \` before interpolating into a `MATCH` glob — an unescaped pattern deletes keys this store does not own.
 - **Thread/concurrency safety.** The in-memory backend must handle concurrent access correctly (not a concern in single-threaded JS, but important in Go/Rust/Python with threads). Use a mutex/lock or concurrent data structure.

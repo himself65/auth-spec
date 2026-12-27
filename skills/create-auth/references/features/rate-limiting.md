@@ -28,14 +28,26 @@ Use a fixed-window counter. It's the simplest approach and sufficient for auth e
 
 ## Default Limits
 
-| Endpoint                    | Window   | Max Requests | Key                          |
-|-----------------------------|----------|-------------|------------------------------|
-| `POST /api/auth/sign-in`    | 15 min   | 5           | IP + email                   |
-| `POST /api/auth/sign-up`    | 1 hour   | 10          | IP                           |
-| `POST /api/auth/sign-out`   | 1 min    | 10          | session token                |
-| `POST /api/auth/*/send`     | 10 min   | 3           | target (email or phone)      |
-| `POST /api/auth/*/verify`   | 15 min   | 5           | target (email or phone)      |
-| `GET  /api/auth/session`    | —        | —           | **Not rate limited** (read-only, token-protected) |
+| Endpoint (under `/api/auth`) | Window | Max | Key |
+|------------------------------|--------|-----|-----|
+| `sign-in`                    | 15 min | 5   | submitted identifier (canonical email or username) |
+| `sign-in`                    | 15 min | 20  | IP |
+| `sign-up`                    | 1 hour | 3   | email |
+| `sign-up`                    | 1 hour | 10  | IP |
+| `sign-out`                   | 1 min  | 10  | SHA-256 of the session token |
+| `reauthenticate`             | 15 min | 10  | user id |
+| `verify-email/send`, `password-reset/request` | 1 hour | 3 | email |
+| `magic-link/send`            | 15 min | 3   | email |
+| `email-otp/send`             | 10 min | 3   | email |
+| `phone/send` + `phone/attach` (one shared bucket) | 10 min | 3 | phone |
+| every route above that sends mail or SMS, except `sign-up` | 10 min | 10 | IP |
+| `email-otp/verify`, `phone/verify`, `phone/attach/verify` | 15 min | 5 | email or phone |
+| `magic-link/verify`, `passkey/authenticate/*` | 15 min | 100 | IP (the secret cannot be guessed; this only bounds load) |
+| `passkey/register/*`, `two-factor/enable`, `two-factor/verify`, `two-factor/disable` | 15 min | 10 | user id |
+| `two-factor/challenge`       | —      | —   | its own two counters are the limit (`references/features/two-factor.md`) |
+| `GET session`                | —      | —   | **Not rate limited** (read-only, token-protected) |
+
+A route with several rows runs the middleware once per row and is refused as soon as any of them is exceeded. Never give a route a key its request does not carry: `rl:verify:undefined` is one bucket for the whole site, and five magic-link sign-ins would then lock everyone out.
 
 These are defaults. The skill should generate them as configurable constants (environment variables or a config object) so the user can tune without editing middleware code.
 
@@ -43,19 +55,20 @@ These are defaults. The skill should generate them as configurable constants (en
 
 The rate limit key determines what is being throttled. Use the pattern `rl:{endpoint}:{identifier}`, and let the middleware append the aligned `:{windowStart}` segment described above (the examples below omit it):
 
-- **Sign-in**: `rl:sign-in:{ip}:{email}` — keyed on both IP and email. This prevents credential stuffing (many passwords for one email) while still allowing different users from the same IP (e.g., corporate NAT, shared wifi).
-- **Sign-up**: `rl:sign-up:{ip}` — keyed on IP only. Email isn't useful here because attackers use different emails.
-- **Sign-out**: `rl:sign-out:{token}` — keyed on session token. Prevents abuse of the sign-out endpoint.
-- **OTP/magic-link send**: `rl:send:{target}` — keyed on the target (email or phone). Prevents spamming a single recipient.
-- **OTP/magic-link verify**: `rl:verify:{target}` — keyed on target. Prevents brute-forcing short codes.
+- **Sign-in**: two buckets, `rl:sign-in:id:{identifier}` and `rl:sign-in:ip:{ip}`. A single `{ip}:{email}` key bounds neither attack: one IP spraying a leaked password over many accounts, or many proxies on one account, gets a fresh bucket each time. The cost is that a stranger can pause sign-in for one identifier until the window ends, so keep it short and never turn it into a permanent lock. Raise the IP number if your users share a large network (corporate NAT, university wifi).
+- **Sign-up**: two buckets, `rl:sign-up:email:{email}` and `rl:sign-up:ip:{ip}`. Every sign-up sends mail, to a new address or to its existing owner, so without the first one a caller who rotates IPs can bomb one mailbox. Both apply before any lookup, so a 429 says nothing about whether the address is registered.
+- **Sign-out**: `rl:sign-out:{sha256(token)}` — keyed on the session token's hash. Never put a raw bearer secret in a key: keys are stored in plaintext and show up in slow logs, `MONITOR` output and error messages.
+- **Send routes**: `rl:{endpoint}:{target}` — keyed on the target (canonical email or phone). Prevents spamming a single recipient.
+- **OTP verify**: `rl:{endpoint}:{target}` — keyed on target. Prevents brute-forcing short codes.
 
 ### IP Address Extraction
 
-`X-Forwarded-For` is request content, not a fact. An *appending* proxy leaves the leftmost token exactly as the client sent it, so `xff.split(",")[0]` is forgeable even behind a load balancer you own — a caller rotates it and gets a fresh bucket on every request. Resolve the client IP in this order:
+`X-Forwarded-For` is request content, not a fact. An *appending* proxy leaves the leftmost token exactly as the client sent it, so `xff.split(",")[0]` is forgeable even behind a load balancer you own — a caller rotates it and gets a fresh bucket on every request. Resolve the client IP in one `clientIp()` helper, shared by the limiter and the session row's `ipAddress`, in this order:
 
-1. A single-valued header your proxy **overwrites** (`X-Real-IP`, `CF-Connecting-IP`), when one is configured
-2. Otherwise `X-Forwarded-For` walked **right-to-left** past your own proxy IPs/CIDRs (or a configured hop count), taking the first untrusted hop
+1. The **one** header your proxy overwrites on every request (`X-Real-IP`, `CF-Connecting-IP`), named in config as `CLIENT_IP_HEADER`. Never a list of candidates: a client can set any header in it that your proxy does not
+2. Otherwise, only when trusted proxies are configured, `X-Forwarded-For` walked **right-to-left** past your own proxy IPs/CIDRs (or a configured hop count), taking the first untrusted hop
 3. Otherwise the socket remote address — over-broad but unforgeable
+4. No address at all (a serverless runtime with nothing configured) is a deployment error: warn loudly at startup and store `null` on the session. Do not fall back to a raw forwarded header, and do not skip the limiter. Every IP bucket is then one shared bucket, so give it its own site-wide ceiling, not the per-IP number — at 10 per hour one attacker would close sign-up for everyone. The buckets keyed on an account keep working
 
 Steps 1 and 2 only hold if the origin is unreachable except through those proxies.
 
@@ -80,13 +93,14 @@ function rateLimitMiddleware(kvCache, config) {
     try {
       count = await kvCache.increment(key, config.windowSeconds)
     } catch (err) {
-      log.error("rate limiter store unavailable", err)   // fail open — see Implementation Rules
-      return next(request)
+      // never the key or the raw error object: clients attach the command and its arguments
+      log.error("rate limiter store unavailable", { op: "increment", endpoint: config.endpoint, error: err.name, code: err.code })
+      return next(request)                                // fail open — see Implementation Rules
     }
 
     // 3. Decide on the value increment returned — no second read, no set
     if (!Number.isInteger(count) || count < 1) {
-      log.error("rate limiter store returned a non-count", { key, count })  // corrupt/foreign write — fail open
+      log.error("rate limiter store returned a non-count", { endpoint: config.endpoint })  // corrupt/foreign write — fail open
       return next(request)
     }
     if (count > config.max) {
@@ -103,6 +117,8 @@ function rateLimitMiddleware(kvCache, config) {
 ```
 
 A backend that returns something other than a positive integer from `increment` (a corrupt or foreign write at that key) is a store failure, not a count: log it and take the same fail-open branch, never throw out of the middleware and never treat it as `0`.
+
+That branch turns one adapter bug into a permanent bypass: a backend that returns the count as **text** (`"6"`, which is how node-postgres returns a text or `bigint` column) fails the integer check on every request. `increment` must convert before returning (`references/features/kv-cache.md`). Test the configured backend, not the in-memory default: `max + 1` calls must return `1..max+1`, and request `max + 1` must get a 429.
 
 ## Response on Rate Limit
 
@@ -125,11 +141,13 @@ Allow per-endpoint overrides of the default limits. The generated code should su
 
 ```
 rateLimitRules: {
-  "sign-in": { window: 900, max: 5 },      // 15 min, 5 requests
-  "sign-up": { window: 3600, max: 10 },     // 1 hour, 10 requests
-  "sign-out": { window: 60, max: 10 },
+  "sign-in": [                              // one entry per bucket
+    { key: "identifier", window: 900, max: 5 },
+    { key: "ip", window: 900, max: 20 },
+  ],
+  "sign-out": [{ key: "session", window: 60, max: 10 }],
   // Add custom rules for any endpoint:
-  "two-factor/challenge": { window: 600, max: 3 },
+  "api-keys/create": [{ key: "user", window: 3600, max: 10 }],
 }
 ```
 
@@ -142,20 +160,20 @@ Setting an endpoint to `false` or `null` disables rate limiting for that endpoin
 - **Always include `Retry-After` header** on 429 responses. This is required by HTTP spec (RFC 6585) and expected by well-behaved clients.
 - **Make limits configurable.** Use environment variables or a config object — don't hardcode window sizes and max counts into the middleware.
 - **Don't rate limit `GET /session`** — it's read-only and already token-protected. Rate limiting it would add latency to every authenticated page load.
-- **Fail open.** If the KV cache is unavailable (Redis down, database timeout), allow the request through. Blocking legitimate users is worse than temporarily losing rate limiting. Log the failure loudly for monitoring. Code-verification counters (OTP, 2FA) fail **closed** instead.
+- **Fail open.** If the KV cache is unavailable (Redis down, database timeout), allow the request through. Blocking legitimate users is worse than temporarily losing rate limiting. Log the failure loudly for monitoring. Code-verification counters (OTP, 2FA) fail **closed** instead, and are bumped **before** the code is compared, or a parallel burst compares every guess while the count still reads 0.
 - **Don't use distributed locking — use `increment`.** The atomic counter is what makes the limit hold under a burst; a lock on top of `get`/`set` is slower and no more correct. Auth rate limits are still approximate at window boundaries, and that is fine.
 - **Await the counter write before responding.** The limiter's `increment` is not fire-and-forget. On serverless and edge runtimes the instance can be frozen the moment the response is returned, so an unawaited increment may never reach the store and the next request sees a stale count. Only genuinely best-effort work may be deferred, and only through a mechanism the platform guarantees — `waitUntil`, a queue, or cron — with an awaited fallback when none is configured.
-- **IP behind proxies.** Document which trusted client-IP header the limiter reads and require the user to configure their reverse proxy (nginx, Cloudflare, etc.) to set it. A limiter left reading raw `X-Forwarded-For` is silently bypassable — worse than no limiter, because it looks like it works. With no trusted header configured, fall back to the connection IP and warn that limits will be coarser behind a proxy.
+- **IP behind proxies.** Document that `CLIENT_IP_HEADER` names the header the limiter reads and require the user to configure their reverse proxy (nginx, Cloudflare, etc.) to set it. A limiter left reading raw `X-Forwarded-For` is silently bypassable — worse than no limiter, because it looks like it works. With no trusted header configured, fall back to the connection IP and warn that limits will be coarser behind a proxy.
 
 ## Best Practices (Industry Consensus)
 
 - **Fixed window is sufficient for auth endpoints.** The simplicity outweighs the edge-case burst at window boundaries. Sliding window is better for high-throughput data APIs, but auth endpoints don't see that traffic pattern.
-- **Key on IP + email for sign-in.** This is the standard approach to prevent credential stuffing while allowing multiple users from the same network (corporate NAT, university wifi).
+- **Count sign-in per account and per IP, separately.** The account bucket stops a distributed attack on one user, the IP bucket stops one host spraying many. One combined IP + email key does neither.
 - **Treat password reset as a login endpoint** in terms of rate limiting. OWASP guidance: password reset is functionally equivalent to authentication and should have the same protections.
 - **Limit OTP validation attempts.** Cap verification tries (e.g., 5 per 15 min per target) to prevent brute-forcing short codes. A 6-digit OTP has only ~20 bits of entropy — without rate limiting, it can be brute-forced in seconds.
 - **Progressive delays for repeated failures.** Consider exponential backoff (doubling the wait after each failure) for the same key. This slows automated attacks without permanently locking legitimate users. Implementation: track the failure count with its own `increment`ed key alongside the rate limit counter.
 - **Return consistent error shapes.** The 429 response body should match the project's error format for other endpoints (same `error` field name, same structure). Don't introduce a different error format just for rate limiting.
-- **Log rate limit hits.** Log when a client is rate-limited (IP, endpoint, count) for security monitoring. Don't log the full request body — it may contain passwords.
+- **Log rate limit hits.** Log when a client is rate-limited (IP, endpoint, count) for security monitoring. Don't log the bucket key or the request body — they carry emails and passwords.
 - **Normalize IPv6.** Convert `::ffff:x.x.x.x` to plain IPv4. Without this, the same client can trivially bypass IP-based limits by switching address formats.
 
 ## Reference Implementations

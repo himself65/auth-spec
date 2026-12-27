@@ -15,19 +15,18 @@ Email-verification links, password-reset links, magic links, OTPs, invitation to
 | Check | Requirement |
 |-------|------------|
 | Generation | Cryptographically random, ≥ 128 bits entropy (32 hex / 22 base64url). For numeric OTP: 6–8 digits. Never time-derived, sequential, or predictable. |
-| Storage | Store a **hash** of the token (SHA-256) server-side, not the raw token. Compare using constant-time equality. A DB dump must not yield reusable tokens. |
-| One-time use | Mark consumed on first successful use — **atomically**. Use a single conditional write (`UPDATE … WHERE token_hash = ? AND consumed_at IS NULL`, or `DELETE … RETURNING`) and proceed only when exactly one row changed. A find-then-update sequence is a race: concurrent requests both pass the check and the token is consumed twice (two sessions from one magic link, one reset link changing the password twice). Subsequent attempts fail even within the TTL. A token or challenge kept in a KV store is consumed with one `getAndDelete` (Redis `GETDEL`), never `get` then `delete`; an attempt counter is bumped with an atomic `increment` and decided on the returned value, never read-compare-write. |
-| Order of operations | Run every check that does not depend on the token — password policy, field shapes, size limits — **before** the atomic consume, and perform the state change immediately after it. Anything fallible in between spends the credential on a user error and forces a fresh issuance round trip. Ordering only: a wrong or expired token still counts against the attempt cap below. |
+| Storage | Store a **hash** of the token (SHA-256) server-side, not the raw token. Look it up by that hash (see *Constant-time lookup*). A DB dump must not yield reusable tokens. |
+| One-time use | Mark consumed on first successful use — **atomically**. Use a single conditional write (`UPDATE … WHERE token_hash = ? AND consumed_at IS NULL`, or `DELETE … RETURNING`) and proceed only when exactly one row changed. A find-then-update sequence is a race: concurrent requests both pass the check and the token is consumed twice (two sessions from one magic link, one reset link changing the password twice). Subsequent attempts fail even within the TTL. A token or challenge kept in a KV store is consumed with one `getAndDelete` (Redis `GETDEL`), never `get` then `delete`. |
+| Order of operations | Everything that can reject or is slow — shape and size checks, password policy, breach check, hashing — runs **before** the consume; the atomic consume and the state change then share **one transaction**. A user error must not burn the link, and a failed write or revocation must roll the consume back, never leave a new password beside the attacker's live session. A *refused proof* (the address changed since issuance) is not an error: commit the consume, change nothing else. Rejecting an unknown or expired token up front, before paying for a hash, is safe for a ≥ 128-bit random token; a 6-digit code must reserve an attempt instead (see the attempt cap below). |
 | Short TTL | Reset: ≤ 30 min. Email verification: ≤ 24 h. Magic link: ≤ 15 min. OTP: ≤ 10 min (shorter is better). Invitations: ≤ 7 days. Enforce server-side — don't trust a JWT `exp`. |
 | Scope binding | Token stores the `userId` (and `action` — "reset", "verify", "invite"). Reject cross-type use (a "verify" token cannot complete a reset). |
-| Invalidate on state change | Password change / MFA change / email change must invalidate **all** outstanding tokens for that user. |
-| Invalidate siblings on use | Using one reset token invalidates all other pending reset tokens for that account. |
-| Delivery channel binding | A token emailed to `foo@example.com` should only be usable to act on the account whose current email is `foo@example.com` at consumption time, not just at issuance. Otherwise an attacker who emails-change mid-flow races the token. |
+| Invalidate on state change | Using a reset token, or changing the password, MFA or email, invalidates every other outstanding token that could still **open or change** the account: reset links, magic links, OTPs, pending 2FA challenges, change-email links. A leftover confirm-your-email token for the same address is harmless. |
+| Delivery channel binding | Where an account's email can change, the token row stores the `userId` *and* the address it was sent to. Resolve the account by that `userId`, and require its current email to still equal that address at consumption. Looking the account up *by address* is not the same check: an address that was released and registered by someone else resolves to their account. |
 | Bind async proofs to the value proved | When ownership is proved by an external round trip (DNS TXT, `.well-known` fetch, SMS/email echo, webhook callback), the write that records the proof must name the proven value **and** the row's immutable primary key: `UPDATE … SET verified = true WHERE id = $1 AND domain = $2`. Guarding on a re-registrable business key (`providerId`, slug) lets the record be deleted and re-registered mid-flight. Zero rows changed means the subject mutated: discard the proof, return `409`, do not retry the write. Any update to the proven value clears the verified flag in the same statement. |
-| Proof outranks pre-existing credentials | When a magic-link or OTP token proves control of an identifier and resolves to an **existing, never-verified** account, delete that account's credentials and revoke its sessions *before* marking it verified and issuing the session — one transaction, gated on the verified flip as a conditional write. Otherwise a password planted on the unverified row (open registration + enumeration-safe sign-up) survives the owner's first sign-in: pre-account hijacking, CWE-287. Requiring verification before password sign-in does not help — the passwordless proof is what lifts that gate. The dedicated confirm-your-email link is exempt; it confirms the password its own sign-up set. **Audit it from the schema, not by analogy:** what a planted row can carry is whatever the user model can hold — read the schema/migrations for passkey, TOTP, linked-account and API-key tables and the flows that attach them. A password reset that replaces the only credential the model has leaves nothing to strip; a magic-link or OAuth sign-in that adopts the row and leaves `passwordHash` untouched is the bug. |
+| Proof outranks pre-existing credentials | When a magic-link or OTP token proves control of an identifier and resolves to an **existing, never-verified** account, delete that account's credentials and revoke its sessions *before* marking it verified and issuing the session — one transaction, gated on the verified flip as a conditional write. Otherwise a password planted on the unverified row (open registration + enumeration-safe sign-up) survives the owner's first sign-in: pre-account hijacking, CWE-287. Requiring verification before password sign-in does not help — the passwordless proof is what lifts that gate. The dedicated confirm-your-email link is exempt; it confirms the password its own sign-up set. **Audit it from the schema, not by analogy:** what a planted row can carry is whatever the user model can hold — read the schema/migrations for passkey, TOTP, linked-account, API-key, trusted-device and OAuth/MCP grant tables and the flows that attach them. A password reset that replaces the only credential the model has leaves nothing to strip; a magic-link or OAuth sign-in that adopts the row and leaves `passwordHash` untouched is the bug. |
 | Rate-limit issuance | See `rate-limiting.md`. Cap requests per account, per IP, and global — both to prevent enumeration and to prevent email/SMS bombardment. |
-| Constant-time lookup | Lookup by token-hash returns the same latency whether found or not. Don't branch on existence before hashing. |
-| Don't log tokens | No raw tokens in application logs, error logs, or third-party error trackers. Log only the token ID (a non-sensitive UUID) for support. |
+| Constant-time lookup | Look tokens up by their hash, so a comparison never runs on the raw value, and give unknown, expired and consumed tokens the same response. |
+| Don't log tokens | No raw tokens in application logs, error logs, or third-party error trackers. Log only the token ID (a non-sensitive UUID) for support. Storage keys end up in logs too: key KV entries by `sha256(token)`, and log a store failure without its key, value or raw error object (`error-handling.md`). |
 | Don't put tokens in URL fragments that then POST | A token in `?t=...` ends up in browser history, Referer, and analytics. Mitigate: strip from `Referer` (`Referrer-Policy: no-referrer` on reset pages), redirect away from the token URL once consumed, and keep TTL short. If that reset page submits an **HTML form** rather than `fetch()`, `no-referrer` also nulls its `Origin` — the form's CSRF gate must accept `Sec-Fetch-Site: same-origin` or it will 403 the reset it was protecting (`csrf-protection.md`). |
 
 ### Checklist — Password Reset
@@ -35,8 +34,8 @@ Email-verification links, password-reset links, magic links, OTPs, invitation to
 | Check | Requirement |
 |-------|------------|
 | Response uniformity | "If an account exists with that email, we sent a reset link" — identical response whether or not the account exists. See `error-handling.md`. |
-| Invalidate sessions on completion | On successful reset, revoke all active sessions for that user except (optionally) the current one. |
-| Require MFA after reset | If the account has MFA, enforce it after password reset before issuing a session. See `mfa-passkeys.md`. |
+| Revoke everything that opens the account | On successful reset, in the transaction that writes the password, revoke **every** session for that user and whatever else lets someone back in without the new password, where the app has it: refresh tokens and OAuth/MCP grants including unredeemed authorization codes, trusted devices, pending 2FA challenges, other outstanding tokens (see *Invalidate on state change*). Key on the user id, since a grant made during the compromise may hang off no live session (better-auth fixed this in the 1.8 beta). Do not silently delete a verified account's passkeys, API keys or linked accounts; list them in the notification below. |
+| Require MFA after reset | If the account has MFA, enforce it after password reset before issuing a session — or issue none and send the user to sign in. See `mfa-passkeys.md`. |
 | No password leak in the URL | The link carries the reset token, not the new password. The new password is submitted via POST over HTTPS. |
 | Notify on completion | Send an email to the user's current address when a reset completes. Include IP/UA and a "wasn't me" link. |
 
@@ -44,12 +43,14 @@ Email-verification links, password-reset links, magic links, OTPs, invitation to
 
 | Check | Requirement |
 |-------|------------|
-| Something must set the flag | If the schema carries a verified flag, exactly one thing may set it: proof of control over the address at that moment — a consumed verification link, or a completed magic-link / email-OTP sign-in. A flag nothing can set is permanently `false`, and every gate that reads it (org invitations, step-up, recovery) fails closed without ever saying so. |
-| Reap unverified accounts | An account whose address was never verified must be deleted on a short TTL (24–72 h, never shorter than the verification link's TTL). An unverified row holding an address is a reservation an attacker can make against any address — the precondition for pre-account hijacking. Carve-out: a row that reserves no address — `email` NULL or a `*.placeholder.invalid` placeholder — survives on whatever identifier it did prove (`phoneVerified`). A row holding a real, unverified address is reaped regardless of any other proof; only verifying that address saves it. |
+| Something must set the flag | If the schema carries a verified flag, exactly one kind of event may set it: proof of control over the address at that moment — a consumed verification link, a completed reset by mailed link, a magic-link / email-OTP sign-in, a change-email link opened from the new inbox, or an IdP's strictly parsed `email_verified` for that address (`oauth-oidc.md`). A flag nothing can set is permanently `false`, and every gate that reads it (org invitations, step-up, recovery) fails closed without ever saying so. |
+| Reap unverified accounts | In an app that requires verification before first use, an account whose address was never verified is deleted on a short TTL (24–72 h, never shorter than the verification link's TTL). Where unverified users may use the app (auto-sign-in sign-up), a reaper deletes people with data: that is a product decision to raise, not a finding, and the strip in *Proof outranks pre-existing credentials* is the defence. For an app already live see "retroactive gate" in `SKILL.md`. An unverified row holding an address is a reservation an attacker can make against any address — the precondition for pre-account hijacking. Carve-out: a row that reserves no address — `email` NULL or a `*.placeholder.invalid` placeholder — survives on whatever identifier it did prove (`phoneVerified`). A row holding a real, unverified address is reaped regardless of any other proof; only verifying that address saves it. |
 | Pending email change | Store the new email separately until verified. Don't update the primary email until the new address confirms. |
 | Verify both sides on email change | Send a "you requested to change" notice to the **old** email (with a cancel link), and a "confirm" link to the **new** email. Otherwise an attacker who temporarily controls the session can silently change email. |
-| Email change invalidates tokens/sessions | On email change completion, invalidate all sessions and pending reset/verification tokens; require re-login. |
-| Changing a verified value voids its proof | A verified flag is a claim about the value stored at that instant, not a property of the row. Prefer the pending-change pattern above; where a value can still be edited directly (admin tool, profile `PATCH`, imported record), the write that changes `email`, `phoneNumber`, or any other attribute you later trust must set its verified flag to `false` in the **same statement** — not in a follow-up query an early return or a crash can skip. Stronger: key the proof to the value (a row per `(userId, normalizedValue)`) so a new value cannot inherit an old proof. One flag must never cover a **list** of values — proving one entry marks them all trusted, and an entry added later inherits the proof. |
+| Email-change token: bind and scope | The token has its own purpose (`change-email`) and stores `userId`, the current address and the new one. Redeem with one conditional write, `SET email = $new WHERE id = $userId AND email = $current`: resolving the account by the old address lets a stale link act on whoever registered that address since (better-auth GHSA-hwq2-v29r-p69r). If the new address was taken meanwhile, answer like an expired token; if a different user is signed in, reject. Redemption **never creates a session** — it proves an inbox, not the account. Only the link delivered to the new address proves that address; a step that merely approves from the old one carries `emailVerified` over unchanged, and if it was false, the new address gets an ordinary verification link. |
+| Email change invalidates tokens/sessions | On completion, revoke the user's other sessions (all of them if the link was opened signed out) and every pending reset/verification token. |
+| Changing a verified value voids its proof | A verified flag is a claim about the value stored at that instant, not a property of the row. Prefer the pending-change pattern above; where a value can still be edited directly (admin tool, profile `PATCH`, imported record), the write that changes `email` or any other attribute you later trust must set its verified flag to `false` in the **same statement** — not in a follow-up query an early return or a crash can skip. Stronger: key the proof to the value (a row per `(userId, normalizedValue)`) so a new value cannot inherit an old proof. One flag must never cover a **list** of values — proving one entry marks them all trusted, and an entry added later inherits the proof. |
+| No unproven number in a unique phone column | If `phoneNumber` is unique and signs people in, clearing the flag is not enough: a stored claim is a reservation, so anyone could park a victim's number on their own row and lock the owner out of phone sign-in (better-auth GHSA-q747-mqgr-4gh7). The pending number lives on the code row with the requesting `userId`; the number and `phoneVerified = true` are written together after the code is consumed; sign-up, profile and IdP-mapping input can set neither. An unverified *contact* number belongs in a separate, non-unique column. Password reset by SMS acts only on a verified number and otherwise sends nothing behind the same 200. |
 
 ### Checklist — Magic Link
 
@@ -65,8 +66,8 @@ Email-verification links, password-reset links, magic links, OTPs, invitation to
 | Check | Requirement |
 |-------|------------|
 | Length | 6 digits is the UX floor; 8 digits for higher-value flows. With a 5-attempt lockout, 6 digits is tolerable. |
-| Attempt cap | Invalidate the code after ~5 wrong attempts. Don't just block further requests — the code must be **dead**. |
-| Single outstanding code | Issuing a new code invalidates the previous one. |
+| Attempt cap | Invalidate the code after ~5 attempts. Don't just block further requests — the code must be **dead**. **Reserve the attempt, then compare**: `UPDATE … SET attempts = attempts + 1 WHERE id = $1 AND attempts < 5 AND expires_at > now() RETURNING code_hash`; no row means the submitted code is never looked at. In a KV store, `increment` first and decide on the returned value. Counting after a mismatch stops nothing: a parallel burst is compared while the counter still reads 0. An endpoint that only answers "is this code right?" is a guess too: it spends from the same counter and leaves a correct code usable (better-auth GHSA-2f9c-7xj7-gh55). |
+| Single outstanding code | Issuing a new code invalidates the previous one, held by the database: a unique constraint on `(purpose, target)` and one upsert that replaces id, hash, expiry and `attempts = 0`. Delete-then-insert leaves two live codes, each with its own budget, when two sends overlap. The attempt and the consume name the row they read (`id AND code_hash`), so a slow check of the old code cannot spend or remove the new one (better-auth #12893, #12956). Never write a consumed code back. Resetting attempts on resend is safe only behind a per-target send limit. |
 | Channel | Email/authenticator > SMS. SMS is vulnerable to SIM swap and pumping (see `rate-limiting.md`). |
 | Cross-channel prevent | A code sent via email is not usable to verify a phone number, and vice versa. Bind `(code, target, channel)`. |
 
@@ -91,43 +92,55 @@ async function confirmReset(token, newPassword) {
 
 ```typescript
 // GOOD: hashed storage, one-time, short TTL, invalidated on use, sessions revoked
-async function issueReset(email) {
-  const user = await db.user.findUnique({ where: { email } });
-  if (user) {
-    const raw = crypto.randomBytes(32).toString('base64url');
-    const hash = crypto.createHash('sha256').update(raw).digest('hex');
-    await db.resetToken.deleteMany({ where: { userId: user.id } }); // invalidate siblings
-    await db.resetToken.create({
-      data: { userId: user.id, tokenHash: hash, expiresAt: new Date(Date.now() + 30 * 60_000) },
-    });
-    await sendEmail(user.email, `https://example.com/reset?t=${raw}`);
-  }
-  // Always same response:
+function requestReset(email) {
+  // Off the response path (queue, waitUntil; errors are logged), so neither
+  // latency nor failure tells a registered address from an unknown one.
+  runInBackground(() => issueReset(email));
   return { status: 'ok' };
 }
 
+async function issueReset(email) {
+  const user = await db.user.findUnique({ where: { email } });
+  if (!user) return;
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+  await db.resetToken.deleteMany({ where: { userId: user.id } }); // invalidate siblings
+  await db.resetToken.create({
+    data: { userId: user.id, email: user.email, tokenHash, expiresAt: new Date(Date.now() + 30 * 60_000) },
+  });
+  await sendEmail(user.email, `https://example.com/reset?t=${raw}`);
+}
+
 async function confirmReset(raw, newPassword) {
-  // Stateless checks first — a policy failure here must not burn the token.
-  if (newPassword.length < 8 || newPassword.length > 4096) {
+  const invalid = () => new HttpError(400, 'Invalid or expired link');
+  const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+  const live = () => ({ tokenHash, consumedAt: null, expiresAt: { gt: new Date() } });
+
+  // Everything that can reject or is slow goes first: none of it burns the token.
+  if (newPassword.length < 8 || newPassword.length > 128) {
     throw new HttpError(400, 'Password does not meet requirements');
   }
-  const hash = crypto.createHash('sha256').update(raw).digest('hex');
-  // Atomic consume: one conditional write, gated on the row count. A
-  // find-then-update sequence lets two concurrent requests both pass the
-  // check and redeem the same token twice.
-  const consumed = await db.resetToken.updateMany({
-    where: { tokenHash: hash, consumedAt: null, expiresAt: { gt: new Date() } },
-    data: { consumedAt: new Date() },
-  });
-  if (consumed.count !== 1) throw new HttpError(400, 'Invalid or expired link');
+  if (!(await db.resetToken.findFirst({ where: live() }))) throw invalid(); // junk never costs a hash
+  if (await isBreached(newPassword)) throw new HttpError(400, 'Password appears in known breaches');
+  const passwordHash = await hashPassword(newPassword);
 
-  const row = await db.resetToken.findUnique({ where: { tokenHash: hash } });
-  await db.$transaction([
-    db.user.update({ where: { id: row.userId }, data: { passwordHash: await hashPassword(newPassword) } }),
-    db.session.deleteMany({ where: { userId: row.userId } }),
-    db.resetToken.deleteMany({ where: { userId: row.userId, consumedAt: null } }),
-  ]);
-  await notifyPasswordChanged(row.userId);
+  const userId = await db.$transaction(async (tx) => {
+    // Still the gate: of two concurrent requests, exactly one sees count === 1.
+    const consumed = await tx.resetToken.updateMany({ where: live(), data: { consumedAt: new Date() } });
+    if (consumed.count !== 1) return null;
+    const row = await tx.resetToken.findUniqueOrThrow({ where: { tokenHash } });
+    // Credential before sessions, so an in-flight sign-in cannot slip between them.
+    const changed = await tx.user.updateMany({
+      where: { id: row.userId, email: row.email }, data: { passwordHash },
+    });
+    if (changed.count !== 1) return null; // address changed since issuance: token stays spent
+    await tx.session.deleteMany({ where: { userId: row.userId } });
+    await tx.resetToken.deleteMany({ where: { userId: row.userId, consumedAt: null } });
+    // …plus refresh tokens, trusted devices, pending 2FA challenges, if the app has them
+    return row.userId;
+  });
+  if (!userId) throw invalid();
+  runInBackground(() => notifyPasswordChanged(userId)); // after commit; no session is minted
 }
 ```
 

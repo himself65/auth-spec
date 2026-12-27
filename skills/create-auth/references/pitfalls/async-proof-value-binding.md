@@ -24,9 +24,12 @@ In raw SQL: `UPDATE domain_claim SET verified = true, verified_at = now(), chall
 
 Zero rows changed means the subject mutated: discard the proof and return `409`. Do not re-read and re-issue the write — the proof is stale, and a retry loop just re-opens the window. The caller must restart verification with a fresh challenge and a fresh external check.
 
-Two companion rules keep the flag honest:
+Three companion rules keep the flag honest:
 
 - Every write path that changes the proven value must clear `verified`, `verifiedAt` and any outstanding challenge **in the same statement** that changes it.
 - One boolean must never cover a list of values. Store the proof per normalized value — a row per `(subjectId, value)` — so a value edited or added later cannot inherit an older value's proof.
+- Never write an unproven value into the **unique login identifier** column of an existing account, not even with `verified = false`. The column is unique, so a stored claim is a reservation (only the sign-up address has to be stored unproven, which is why the reaper and the credential strip exist): anyone could park a victim's phone number on their own row and turn the owner's correct code into a permanent failure (better-auth GHSA-q747-mqgr-4gh7). Keep the pending value on the code or token row, and write value and flag in one statement once it is proved.
+
+**Changing an email address** is this rule with two values. The token names the `userId`, the current address and the new one, and redeems as `UPDATE users SET email = $new, email_verified = true WHERE id = $userId AND email = $current`. Looking the account up by its old address instead is the business-key mistake: once that address is released and registered by someone else, a stale link acts on *their* account (better-auth GHSA-hwq2-v29r-p69r). The link proves the new inbox and not the account, so it never creates a session. A step approved only from the *old* address proves nothing about the new one: carry `emailVerified` over unchanged there instead of setting it.
 
 Distinct from `references/pitfalls/single-use-token-race.md`: that guard is about consuming a credential once, this one is about binding a proof to the value it proved — a subject-field guard, not a consumed-state guard.

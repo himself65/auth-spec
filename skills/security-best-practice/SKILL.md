@@ -17,8 +17,8 @@ Individual security rules are in the `rules/` directory, organized by impact pri
 
 **High Impact:**
 - `rules/session-security.md` — Token generation, `__Host-`/`__Secure-`/`Partitioned` cookies, JWT pitfalls, session fixation, freshness (sudo mode), rotation on state change
-- `rules/input-validation.md` — SQL/NoSQL injection, XSS, SSRF, open redirect, schema validation
-- `rules/oauth-oidc.md` — Code + PKCE, `state`/`nonce`, redirect-URI allow-list, account-linking pre-takeover
+- `rules/input-validation.md` — SQL/NoSQL injection, XSS, SSRF, open redirect, schema validation, filter/sort allow-lists, exact identifier comparison
+- `rules/oauth-oidc.md` — Code + PKCE, `state`/`nonce`, ID-token and userinfo checks, account linking, stored provider tokens, your own token endpoint, device-code approval, SAML service provider
 - `rules/mfa-passkeys.md` — TOTP replay prevention, WebAuthn verification, step-up, recovery codes
 - `rules/token-lifecycle.md` — Password reset, email verification, magic link, OTP, 2FA challenges — hashing & atomic one-time use
 
@@ -36,7 +36,7 @@ Before starting, scan the **whole repository** to understand their stack — eve
 1. Framework config files (`next.config.*`, `package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`, `build.gradle*`, `pom.xml`)
 2. Existing auth code — route handlers for sign-up, sign-in, session, sign-out, password reset, email verification
 3. Database/ORM setup and session storage (DB table, Redis, JWT)
-4. Existing security measures (rate limiting, CSRF tokens, CSP headers, MFA, OAuth providers)
+4. Existing security measures (rate limiting, CSRF tokens, CSP headers, MFA, OAuth/OIDC/SAML providers) and whether the app is itself an authorization server (`/oauth/token`, device codes)
 5. Whether the app uses cookies, Bearer tokens, or both (determines which rules apply)
 
 ## Step 2: Choose Audit Scope
@@ -48,7 +48,7 @@ Ask "Which security areas do you want to audit and harden?" with header "Securit
 - **Credential storage** — "Password hashing (argon2id/bcrypt), breach check, pepper, secret management"
 - **Session security** — "Token generation, cookie flags, expiry, fixation, JWT pitfalls"
 - **Input validation** — "SQL/NoSQL injection, XSS, SSRF, open redirect, schema validation"
-- **OAuth / OIDC** — "Code + PKCE, state/nonce, redirect URIs, account linking pre-takeover"
+- **OAuth / OIDC / SAML** — "Code + PKCE, state/nonce, ID-token checks, account linking, token endpoint, SAML responses"
 - **MFA & passkeys** — "TOTP, WebAuthn, recovery codes, step-up flows"
 - **Short-lived tokens** — "Password reset, email verification, magic link, OTP"
 - **Rate limiting & brute-force protection** — "Multi-dim throttling, SMS pumping, credential stuffing"
@@ -59,11 +59,15 @@ Ask "Which security areas do you want to audit and harden?" with header "Securit
 
 ## Step 3: Run the Audit
 
-**Read the rule file for every selected area before writing any finding** (all of them for a full audit). The checklists hold the non-obvious, auth-specific checks — account linking on an IdP email that was never verified, refresh-token reuse that should revoke the whole family, a sensitive action that needs a fresh sign-in — that a general code review does not think to look for. Then review the user's code against each checklist row. Report findings as:
+**Read the rule file for every selected area before writing any finding** (all of them for a full audit). The checklists hold the non-obvious, auth-specific checks — account linking on an IdP email that was never verified, refresh-token reuse that should revoke the whole family, a sensitive action that needs a fresh sign-in, a link callback that finishes after its session was revoked — that a general code review does not think to look for. Then review the user's code against each checklist row. Report findings as:
 
 - **PASS** — implementation is correct
 - **FAIL** — vulnerability or misconfiguration found (include file path, line number, and fix)
-- **MISSING** — security control is absent (include where to add it and sample code)
+- **MISSING** — a control this app needs is absent (include where to add it and sample code)
+- **N/A** — the feature the row is about does not exist here, or its precondition is false. Group these in one line; never propose building the feature
+- **UNVERIFIED** — the requirement itself is met outside the repository (IdP console, edge/TLS config, key-rotation schedule, support process). List the question to ask under manual action items, not as a finding
+
+Rows worded "consider", "optional" or "prefer" are suggestions: never a FAIL.
 
 ### Severity follows verified preconditions
 
@@ -85,7 +89,7 @@ After applying fixes, produce a summary table:
 |------|--------|-------------|-------|
 | Credential storage | PASS/FAIL | description | Yes/No |
 | Session security | PASS/FAIL | description | Yes/No |
-| OAuth / OIDC | PASS/FAIL | description | Yes/No |
+| OAuth / OIDC / SAML | PASS/FAIL | description | Yes/No |
 | MFA & passkeys | PASS/FAIL | description | Yes/No |
 | Token lifecycle | PASS/FAIL | description | Yes/No |
 | ... | ... | ... | ... |
@@ -108,7 +112,8 @@ After applying fixes:
 - **Adapt to the language/framework idioms.** Use the canonical approach for each ecosystem (e.g. `helmet` middleware in Express, `SecurityFilterChain` in Spring Boot, middleware in Go/Chi).
 - **Be conservative with CSP.** A too-strict `Content-Security-Policy` can break the application. Start in **report-only** mode, collect violations for 1–2 weeks, then enforce.
 - **Be conservative with HSTS preload.** Removal takes weeks. Only preload once every subdomain serves HTTPS.
-- **Respect the auth-spec project rules.** All auth code must be hand-written — no auth libraries (better-auth, next-auth, Auth.js, lucia, passport, etc.). Only allowed deps: web framework, ORM, password-hashing lib, WebAuthn verification lib, security-header/CSRF utility libs, and a rate-limit store client (e.g. Redis).
+- **Never apply a retroactive gate to a live user table unprepared.** Requiring `emailVerified` at sign-in, reaping unverified rows, requiring UV on passkeys or adding `authenticatedAt` changes what existing rows mean. First check that a flow sets the flag at all, then backfill (`authenticatedAt` from `createdAt`; existing accounts exempted or mailed a link) and limit a reaper to rows created after the change. Where that is not possible, make it a manual action item. Never ship a job that deletes accounts unasked.
+- **Respect the auth-spec project rules.** All auth code must be hand-written — no auth libraries (better-auth, next-auth, Auth.js, lucia, passport, etc.). Only allowed deps: web framework, ORM, the project's existing request-validation lib, password-hashing lib, WebAuthn verification lib, JOSE/JWT verification lib, SAML / XML-signature verification lib (canonicalization is not something to hand-write), security-header/CSRF utility libs, and a rate-limit store client (e.g. Redis).
 
 ## Sources
 
@@ -120,7 +125,7 @@ After applying fixes:
 - [OWASP Credential Stuffing Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Credential_Stuffing_Prevention_Cheat_Sheet.html)
 - [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/)
 - [NIST SP 800-63B rev.4 — Digital Identity Guidelines](https://pages.nist.gov/800-63-4/sp800-63b.html)
-- [OAuth 2.0 Security Best Current Practice](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-security-topics)
+- [RFC 9700 — Best Current Practice for OAuth 2.0 Security](https://datatracker.ietf.org/doc/html/rfc9700)
 - [OAuth 2.1 (draft)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1)
 - [W3C WebAuthn Level 3](https://www.w3.org/TR/webauthn-3/)
 - [RFC 8725 — JWT BCP](https://datatracker.ietf.org/doc/html/rfc8725)

@@ -13,22 +13,38 @@
 // hex = "0.4"
 // sha2 = "0.10"
 // tokio = { version = "1", features = ["full"] }
+// tracing = "0.1"   (main installs a subscriber, or every log line below goes nowhere)
 
 use axum::{
-    extract::{ConnectInfo, Json, State},
+    extract::{rejection::JsonRejection, ConnectInfo, FromRequest, Json, Request, State},
     http::{header::CACHE_CONTROL, HeaderMap, HeaderValue, StatusCode},
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
+    BoxError, Router,
 };
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
-use std::net::SocketAddr;
+use sqlx::{PgConnection, PgPool};
+use std::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+};
 use uuid::Uuid;
 
 // --- models ---
+//
+// Every DateTime<Utc> is a timestamptz column; sqlx refuses to decode a zone-less TIMESTAMP
+// into it. A session row also has authenticated_at timestamptz NOT NULL DEFAULT now(): when
+// the user last proved who they are, and the only column a freshness check ("sudo mode") may
+// read. Rotating a session copies it unchanged; if freshness came from created_at, any
+// rotation would make a stolen old session fresh.
+//
+// A session row holds token_hash text NOT NULL UNIQUE, the SHA-256 of the raw token. The raw
+// token exists only in the sign-in response, so a leaked database holds no usable session.
 
 #[derive(sqlx::FromRow, Serialize, Clone)]
 pub struct User {
@@ -134,12 +150,95 @@ pub struct SuccessResponse {
     pub success: bool,
 }
 
+// --- state ---
+
+pub struct Mail {
+    pub to: String,
+    pub subject: String,
+    pub text: String,
+}
+
+pub type MailFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
+pub type Mailer = Arc<dyn Fn(Mail) -> MailFuture + Send + Sync>;
+
+// Filled in by main, once, at boot.
+pub struct AuthConfig {
+    // The public origin emailed links are built on (APP_BASE_URL). Never derive it from the
+    // request's Host, which the caller controls.
+    pub base_url: String,
+    // The one header your proxy overwrites on every request (CLIENT_IP_HEADER, for example
+    // "x-real-ip"). None means no proxy: use the socket address.
+    pub client_ip_header: Option<String>,
+    // Hands one message to the project's mail transport (SES, Postmark, an SMTP client).
+    // Accounts cannot be confirmed, and so cannot sign in, until it is set.
+    pub mailer: Option<Mailer>,
+}
+
+#[derive(Clone)]
+pub struct AuthState {
+    pool: PgPool,
+    config: Arc<AuthConfig>,
+    dummy_hash: Arc<str>,
+}
+
+impl AuthState {
+    pub fn new(pool: PgPool, config: AuthConfig) -> Result<Self, argon2::password_hash::Error> {
+        // Sign-in verifies against this when there is no stored hash. It is generated here
+        // rather than pasted in as a constant, so it always parses and always has the cost of
+        // the real ones.
+        let dummy_hash = hash_password(&generate_token())?;
+        if config.mailer.is_none() {
+            tracing::warn!("auth: no mail transport configured; confirmation and reset links are not delivered, so new accounts cannot sign in");
+        }
+        Ok(Self { pool, config: Arc::new(config), dummy_hash: dummy_hash.into() })
+    }
+
+    async fn send_mail(&self, to: &str, subject: &str, text: String) -> Result<(), BoxError> {
+        let Some(mailer) = &self.config.mailer else {
+            return Err("no mail transport configured".into());
+        };
+        mailer(Mail { to: to.to_string(), subject: subject.to_string(), text }).await
+    }
+
+    // The emailed link is the only place a raw verification token ever goes. It must never be
+    // logged: the database holds only a hash, so a log line would be a live credential.
+    fn token_link(&self, path: &str, raw_token: &str) -> String {
+        format!("{}/{path}?token={raw_token}", self.config.base_url.trim_end_matches('/'))
+    }
+
+    async fn send_verify_email_link(&self, email: &str, raw_token: &str) -> Result<(), BoxError> {
+        let link = self.token_link("verify-email", raw_token);
+        // The link activates the password chosen at sign-up, whoever chose it, so say so.
+        let text = format!(
+            "Someone created an account with this address and a password. If that was you, confirm it:\n{link}\nIf it was not you, do not open the link."
+        );
+        self.send_mail(email, "Confirm your email address", text).await
+    }
+
+    // The address to record on a session, or None when it is unknown. Behind a proxy that is
+    // the single header the proxy overwrites, never the first entry of X-Forwarded-For: a
+    // proxy that appends leaves that entry exactly as the client sent it.
+    fn client_ip(&self, headers: &HeaderMap, addr: SocketAddr) -> Option<String> {
+        let ip: IpAddr = match &self.config.client_ip_header {
+            Some(name) => headers.get(name.as_str())?.to_str().ok()?.trim().parse().ok()?,
+            None => addr.ip(),
+        };
+        Some(ip.to_string())
+    }
+}
+
 // --- helpers ---
 
 fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill(&mut bytes);
     hex::encode(bytes)
+}
+
+// argon2 takes any length; the cap only stops a huge body from buying a huge hash. The minimum
+// counts characters, the cap bytes.
+fn is_valid_password(password: &str) -> bool {
+    password.chars().count() >= 8 && password.len() <= 1024
 }
 
 fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
@@ -159,6 +258,8 @@ fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+// The only form of a session or verification token that ever reaches the database. Lookups go
+// by this hash.
 fn hash_token(token: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(token.as_bytes()))
@@ -208,11 +309,12 @@ const PURPOSE_PASSWORD_RESET: &str = "password-reset";
 const VERIFY_EMAIL_DURATION_HOURS: i64 = 24;
 const PASSWORD_RESET_DURATION_MINUTES: i64 = 30;
 
-// Drops the address's outstanding tokens for this purpose and issues one fresh 32-byte
-// token. Only its SHA-256 is stored; the raw value is returned to the caller, goes straight
-// into the emailed link, and is never written down.
+// Drops the user's outstanding tokens for this purpose and issues one fresh 32-byte token.
+// Only its SHA-256 is stored; the raw value is returned to the caller, goes straight into the
+// emailed link, and is never written down. Takes a connection so that sign-up can call it
+// inside its transaction.
 async fn issue_verification_token(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     user_id: &str,
     email: &str,
     purpose: &str,
@@ -220,7 +322,7 @@ async fn issue_verification_token(
 ) -> Result<String, sqlx::Error> {
     sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND purpose = $2")
         .bind(user_id).bind(purpose)
-        .execute(pool).await?;
+        .execute(&mut *conn).await?;
 
     let raw_token = generate_token();
     let now = Utc::now();
@@ -229,31 +331,80 @@ async fn issue_verification_token(
     )
     .bind(Uuid::new_v4().to_string()).bind(user_id).bind(purpose).bind(email)
     .bind(hash_token(&raw_token)).bind(now + ttl).bind(now)
-    .execute(pool).await?;
+    .execute(&mut *conn).await?;
 
     Ok(raw_token)
 }
 
-// Delivers the raw token to the mailbox that must prove it owns the address.
-//
-// There is no mail transport in this reference. Replace the last line with whatever the
-// project already sends mail through (SES, Postmark, an SMTP client); until that is wired
-// the links never leave the process, and no deployment should print a live token.
-fn send_verification_link(email: &str, purpose: &str, raw_token: &str) {
-    let base_url = std::env::var("APP_BASE_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-    let path = match purpose {
-        PURPOSE_PASSWORD_RESET => "reset-password",
-        _ => "verify-email",
-    };
-    let link = format!("{base_url}/{path}?token={raw_token}");
+// Locks the user row a verification token belongs to; false means the token is unknown. Call it
+// first in any transaction that spends a token: every transaction here locks the user row before
+// that user's other rows. If a confirmation took its token first, a reset that holds the user and
+// deletes that token would deadlock with it. NO KEY: a plain FOR UPDATE also blocks the
+// foreign-key check of every insert that references the user.
+async fn lock_token_owner(conn: &mut PgConnection, token_hash: &str) -> Result<bool, sqlx::Error> {
+    let user = sqlx::query(
+        "SELECT id FROM users WHERE id = (SELECT user_id FROM verification_tokens WHERE token_hash = $1) FOR NO KEY UPDATE"
+    )
+    .bind(token_hash)
+    .fetch_optional(conn).await?;
+    Ok(user.is_some())
+}
 
-    // Hand `link` to the project's mail transport here. It must never be logged:
-    // the raw token is only ever stored as a hash, so a log line is a live credential.
-    let _ = (email, link);
+// Runs work that only happens for some addresses. Doing it before the response would reveal
+// which ones: by latency while the mail provider is slow, by status code while it is down. So
+// the response never waits for it and never learns how it went; failures are logged. A
+// spawned task dies with the process: use a durable queue if a mail lost during a deploy
+// matters.
+fn in_background(task: &'static str, work: impl Future<Output = Result<(), BoxError>> + Send + 'static) {
+    tokio::spawn(async move {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), work).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::error!(task, %err, "auth: background task failed"),
+            Err(_) => tracing::error!(task, "auth: background task timed out"),
+        }
+    });
+}
+
+// The name PostgreSQL gives a UNIQUE constraint on users.email. If the migration names it
+// differently, change it here, or duplicates turn into 500s.
+const USERS_EMAIL_KEY: &str = "users_email_key";
+
+// Reads the driver's error kind and constraint name, never the message. Only the email
+// constraint earns the duplicate-email reply; an outage or any other violation must not be
+// reported to the user as a sign-up that worked.
+fn is_duplicate_email(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|db| db.is_unique_violation() && db.constraint() == Some(USERS_EMAIL_KEY))
 }
 
 fn error_json(status: StatusCode, msg: &str) -> impl IntoResponse {
     (status, Json(ErrorResponse { error: msg.to_string() }))
+}
+
+// Logs the cause and answers a generic 500. A sqlx server error prints its message, not the
+// bound parameters; a wrapper that prints those would put tokens and addresses in the log.
+fn server_error(op: &str, err: impl std::fmt::Display) -> Response {
+    tracing::error!(%err, "auth: {op}");
+    error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+}
+
+// `Json`, except that a malformed body, a missing field or a wrong type is a 400 in the same JSON
+// shape as every other error. Axum's own rejection is plain text that quotes the parser.
+struct JsonBody<T>(T);
+
+impl<S, T> FromRequest<S> for JsonBody<T>
+where
+    S: Send + Sync,
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Json::from_request(req, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(_) => Err(error_json(StatusCode::BAD_REQUEST, "invalid request body").into_response()),
+        }
+    }
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -274,7 +425,9 @@ fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
 
 // --- router ---
 
-pub fn auth_router() -> Router<PgPool> {
+// Serve the app with `into_make_service_with_connect_info::<SocketAddr>()`. Sign-in extracts
+// `ConnectInfo`, and under a plain `axum::serve(listener, app)` every sign-in is a 500.
+pub fn auth_router(state: AuthState) -> Router {
     Router::new()
         .route("/sign-up", post(sign_up))
         .route("/sign-in", post(sign_in))
@@ -284,166 +437,234 @@ pub fn auth_router() -> Router<PgPool> {
         .route("/verify-email/confirm", post(verify_email_confirm))
         .route("/password-reset/request", post(password_reset_request))
         .route("/password-reset/confirm", post(password_reset_confirm))
+        .layer(map_response(no_store))
+        .with_state(state)
 }
 
-// --- handlers ---
-
-async fn sign_up(
-    State(pool): State<PgPool>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<SignUpRequest>,
-) -> impl IntoResponse {
-    // Canonicalize email before validation and storage
-    let email = normalize_email(&req.email);
-    if !is_valid_email(&email) || req.password.len() < 8 {
-        return error_json(StatusCode::BAD_REQUEST, "invalid email or password (min 8 chars)").into_response();
-    }
-
-    // Always hash password to prevent timing-based email enumeration
-    let password_hash = match hash_password(&req.password) {
-        Ok(h) => h,
-        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
-    };
-
-    let user_id = Uuid::new_v4().to_string();
-    let token = generate_token();
-    let now = Utc::now();
-    let expires_at = now + Duration::days(SESSION_DURATION_DAYS);
-
-    let mut tx = match pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
-    };
-
-    let insert_result = sqlx::query(
-        "INSERT INTO users (id, email, name, email_verified, created_at, updated_at) VALUES ($1, $2, $3, false, $4, $4)"
-    )
-    .bind(&user_id).bind(&email).bind(&req.name).bind(now)
-    .execute(&mut *tx).await;
-
-    if let Err(e) = insert_result {
-        // Unique constraint violation (duplicate email) — return fake success
-        // to prevent email enumeration. The dummy token won't resolve to a session.
-        let msg = e.to_string();
-        if msg.contains("unique") || msg.contains("duplicate") {
-            return Json(AuthResponse {
-                user: UserResponse { id: Uuid::new_v4().to_string(), email, name: req.name },
-                token: generate_token(),
-            }).into_response();
-        }
-        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-    }
-
-    // account_id for the credential provider is the user's own id.
-    // The accounts table is UNIQUE on (provider_id, account_id).
-    let _ = sqlx::query(
-        "INSERT INTO accounts (id, user_id, account_id, provider_id, password_hash, created_at, updated_at) VALUES ($1, $2, $3, 'credential', $4, $5, $5)"
-    )
-    .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&user_id).bind(&password_hash).bind(now)
-    .execute(&mut *tx).await;
-
-    // IP from the peer socket address (requires `into_make_service_with_connect_info`
-    // when serving); use X-Forwarded-For instead only when deployed behind a trusted proxy
-    let ip_address = addr.ip().to_string();
-    let user_agent = extract_user_agent(&headers);
-
-    let _ = sqlx::query(
-        "INSERT INTO sessions (id, user_id, token, ip_address, user_agent, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)"
-    )
-    .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&token)
-    .bind(&ip_address).bind(&user_agent).bind(expires_at).bind(now)
-    .execute(&mut *tx).await;
-
-    if tx.commit().await.is_err() {
-        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-    }
-
-    // Nothing else in a password-only build ever sets email_verified, and a row that proves
-    // no identifier gets reaped, so the confirmation link goes out on every sign-up. Issued
-    // after the commit: a mail failure must not undo a created account, and the user can ask
-    // for another link from /verify-email/send.
-    if let Ok(raw_token) = issue_verification_token(
-        &pool, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
-    ).await {
-        send_verification_link(&email, PURPOSE_VERIFY_EMAIL, &raw_token);
-    }
-
-    Json(AuthResponse {
-        user: UserResponse { id: user_id, email, name: req.name },
-        token,
-    }).into_response()
-}
-
-async fn sign_in(
-    State(pool): State<PgPool>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(req): Json<SignInRequest>,
-) -> impl IntoResponse {
-    let email = normalize_email(&req.email);
-    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
-        "SELECT u.id, u.email, u.name, a.password_hash FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.email = $1 AND a.provider_id = 'credential'"
-    )
-    .bind(&email)
-    .fetch_optional(&pool)
-    .await
-    .unwrap_or(None);
-
-    let Some((user_id, email, name, Some(password_hash))) = row else {
-        return error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
-    };
-
-    if !verify_password(&req.password, &password_hash) {
-        return error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
-    }
-
-    let token = generate_token();
-    let now = Utc::now();
-    let ip_address = addr.ip().to_string();
-    let user_agent = extract_user_agent(&headers);
-    let _ = sqlx::query(
-        "INSERT INTO sessions (id, user_id, token, ip_address, user_agent, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)"
-    )
-    .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&token)
-    .bind(&ip_address).bind(&user_agent)
-    .bind(now + Duration::days(SESSION_DURATION_DAYS)).bind(now)
-    .execute(&pool).await;
-
-    Json(AuthResponse {
-        user: UserResponse { id: user_id, email, name },
-        token,
-    }).into_response()
-}
-
-// Every branch below builds its own response, so the header is applied once to whatever
-// comes back — the 401 included. Without it the browser disk-caches this GET and keeps
-// replaying "signed in" with a stale profile after the session has expired server-side.
-async fn get_session(
-    State(pool): State<PgPool>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let mut res = read_session(pool, headers).await;
+// Covers every auth response, errors and rejected bodies included, so no handler can forget it.
+// Without it the browser disk-caches GET /session and keeps replaying "signed in" with a stale
+// profile after the session has expired server-side.
+async fn no_store(mut res: Response) -> Response {
     res.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
-async fn read_session(pool: PgPool, headers: HeaderMap) -> Response {
+// --- the one way in ---
+
+// How the caller proved who the user is. Add a variant per sign-in method.
+enum SignInMethod<'a> {
+    // Carries the stored hash the password was just checked against.
+    Password { verified_hash: &'a str },
+}
+
+// The only way a session comes to exist: every sign-in method proves who the user is, then
+// calls this. A check written into one handler instead is skipped by the next method somebody
+// adds. None means refused — the user is gone, or the credential changed while it was being
+// verified — and is answered like a wrong password.
+async fn complete_sign_in(
+    pool: &PgPool,
+    user_id: &str,
+    method: SignInMethod<'_>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> Result<Option<(User, String)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    // FOR SHARE: a ban or deletion that commits first is seen here, and one that comes later
+    // waits for this transaction and then finds the new session to delete.
+    let user = sqlx::query_as::<_, User>(
+        "SELECT id, email, name, image, email_verified, created_at, updated_at FROM users WHERE id = $1 FOR SHARE"
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx).await?;
+    let Some(user) = user else { return Ok(None) };
+    // This core build has no ban flag. If you add one, refuse a banned user here, and in
+    // get_session too: it must answer 401 for a session the ban failed to delete.
+
+    match method {
+        // The hash was read before a slow verification, and a password reset may have
+        // committed since; its DELETE FROM sessions cannot remove a session that does not
+        // exist yet. So require the same hash again, under a lock. The reset locks the user row
+        // first, as we did: either it committed before us and its new hash is visible here, or
+        // it waits for us and then deletes the session we are about to insert.
+        SignInMethod::Password { verified_hash } => {
+            let current = sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT password_hash FROM accounts WHERE user_id = $1 AND provider_id = 'credential' FOR SHARE"
+            )
+            .bind(&user.id)
+            .fetch_optional(&mut *tx).await?;
+            if !matches!(current, Some((Some(hash),)) if hash == verified_hash) {
+                return Ok(None);
+            }
+        }
+    }
+    // Nor does it have 2FA; if the user has it on and `method` does not already satisfy it,
+    // return a challenge here and insert no session.
+
+    let token = create_session(&mut tx, &user.id, ip_address, user_agent).await?;
+    // The token leaves this function only once its row is stored.
+    tx.commit().await?;
+    Ok(Some((user, token)))
+}
+
+// Inserts the row and returns the raw token, of which the row holds only the hash. Only
+// complete_sign_in may call it.
+async fn create_session(
+    conn: &mut PgConnection,
+    user_id: &str,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> Result<String, sqlx::Error> {
+    let token = generate_token();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)"
+    )
+    .bind(Uuid::new_v4().to_string()).bind(user_id).bind(hash_token(&token))
+    .bind(ip_address).bind(user_agent)
+    .bind(now + Duration::days(SESSION_DURATION_DAYS)).bind(now)
+    .execute(conn).await?;
+    Ok(token)
+}
+
+// --- handlers ---
+
+// Answers a new and an already registered address with the same bytes. It creates no session:
+// a token returned for a taken address would have to be fake, and one GET /session tells a
+// fake token from a real one. The user signs in after confirming. Rate limit it: both branches
+// send mail.
+async fn sign_up(State(state): State<AuthState>, JsonBody(req): JsonBody<SignUpRequest>) -> Response {
+    // Canonicalize email before validation and storage
+    let email = normalize_email(&req.email);
+    if !is_valid_email(&email) || !is_valid_password(&req.password) {
+        return error_json(StatusCode::BAD_REQUEST, "invalid email or password (8 characters to 1024 bytes)").into_response();
+    }
+
+    // Always hash password to prevent timing-based email enumeration
+    let password_hash = match hash_password(&req.password) {
+        Ok(h) => h,
+        Err(err) => return server_error("sign-up: hash password", err),
+    };
+
+    match create_user(&state.pool, &email, req.name.as_deref(), &password_hash).await {
+        Ok(raw_token) => in_background("sign-up confirmation mail", async move {
+            state.send_verify_email_link(&email, &raw_token).await
+        }),
+        // Tell the mailbox, not the caller, or an owner who forgot about the account waits for
+        // a link that never comes. Point to the reset, never to a new confirmation link: on a
+        // row nobody confirmed, a stranger may have chosen the password, and only the reset
+        // replaces it.
+        Err(err) if is_duplicate_email(&err) => in_background("sign-up duplicate notice", async move {
+            let text = "Someone tried to sign up with this address, but it already has an account. \
+                        If it was you, sign in, or reset your password if that does not work. \
+                        Otherwise ignore this mail.";
+            state.send_mail(&email, "You already have an account", text.to_string()).await
+        }),
+        Err(err) => return server_error("sign-up: create user", err),
+    }
+
+    Json(serde_json::json!({"status": "check_email"})).into_response()
+}
+
+// Stores the user, its credential and its confirmation token in one transaction and returns
+// the raw token. A user row that committed without its credential would hold the address: every
+// retry is answered as a duplicate and nobody can sign in. Every result is checked, because
+// after an ignored failure PostgreSQL turns COMMIT into a rollback and sqlx still returns Ok.
+async fn create_user(
+    pool: &PgPool,
+    email: &str,
+    name: Option<&str>,
+    password_hash: &str,
+) -> Result<String, sqlx::Error> {
+    let user_id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO users (id, email, name, email_verified, created_at, updated_at) VALUES ($1, $2, $3, false, $4, $4)"
+    )
+    .bind(&user_id).bind(email).bind(name).bind(now)
+    .execute(&mut *tx).await?;
+
+    // account_id for the credential provider is the user's own id.
+    // The accounts table is UNIQUE on (provider_id, account_id).
+    sqlx::query(
+        "INSERT INTO accounts (id, user_id, account_id, provider_id, password_hash, created_at, updated_at) VALUES ($1, $2, $2, 'credential', $3, $4, $4)"
+    )
+    .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(password_hash).bind(now)
+    .execute(&mut *tx).await?;
+
+    // Nothing else in a password-only build ever sets email_verified, and a row that proves
+    // no identifier gets reaped, so sign-up issues the confirmation link itself.
+    let raw_token = issue_verification_token(
+        &mut tx, &user_id, email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
+    ).await?;
+
+    tx.commit().await?;
+    Ok(raw_token)
+}
+
+// `JsonBody` rejects a non-string or missing password before the handler runs, so a malformed
+// body fails the same way for known and unknown addresses.
+async fn sign_in(
+    State(state): State<AuthState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    JsonBody(req): JsonBody<SignInRequest>,
+) -> Response {
+    let email = normalize_email(&req.email);
+    let row = sqlx::query_as::<_, (String, bool, Option<String>)>(
+        "SELECT u.id, u.email_verified, a.password_hash FROM users u JOIN accounts a ON a.user_id = u.id WHERE u.email = $1 AND a.provider_id = 'credential'"
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await;
+    let credential = match row {
+        Ok(Some((user_id, email_verified, Some(hash)))) => Some((user_id, email_verified, hash)),
+        Ok(_) => None,
+        Err(err) => return server_error("sign-in: look up credential", err),
+    };
+
+    // Exactly one verification on every path. Returning early for an unknown address skips the
+    // slow part, and the difference in response time lists the registered ones.
+    let hash = credential.as_ref().map_or(&*state.dummy_hash, |(_, _, hash)| hash);
+    let password_matches = verify_password(&req.password, hash);
+
+    // An unconfirmed address gets the same 401 as a wrong password: "confirm your email first"
+    // would answer the question sign-up refuses to. The sign-in page shows its "resend
+    // confirmation" link to everyone instead.
+    let (user_id, verified_hash) = match credential {
+        Some((user_id, true, hash)) if password_matches => (user_id, hash),
+        _ => return error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
+    };
+
+    let method = SignInMethod::Password { verified_hash: &verified_hash };
+    let ip_address = state.client_ip(&headers, addr);
+    match complete_sign_in(&state.pool, &user_id, method, ip_address, extract_user_agent(&headers)).await {
+        Ok(Some((user, token))) => Json(AuthResponse { user: user.into(), token }).into_response(),
+        Ok(None) => error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
+        Err(err) => server_error("sign-in: complete", err),
+    }
+}
+
+async fn get_session(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     let Some(token) = extract_bearer_token(&headers) else {
         return error_json(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
 
     let row = sqlx::query_as::<_, (String, String, Option<String>, DateTime<Utc>)>(
-        "SELECT u.id, u.email, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = $1"
+        "SELECT u.id, u.email, u.name, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1"
     )
-    .bind(&token)
-    .fetch_optional(&pool)
-    .await
-    .unwrap_or(None);
+    .bind(hash_token(&token))
+    .fetch_optional(&state.pool)
+    .await;
 
-    let Some((user_id, email, name, expires_at)) = row else {
-        return error_json(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    let (user_id, email, name, expires_at) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_json(StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        // A store error is not "signed out": a client told 401 throws away a live token.
+        Err(err) => return server_error("session: look up", err),
     };
 
     if expires_at < Utc::now() {
@@ -456,50 +677,67 @@ async fn read_session(pool: PgPool, headers: HeaderMap) -> Response {
     }).into_response()
 }
 
-async fn sign_out(
-    State(pool): State<PgPool>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn sign_out(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     if let Some(token) = extract_bearer_token(&headers) {
-        let _ = sqlx::query("DELETE FROM sessions WHERE token = $1")
-            .bind(&token)
-            .execute(&pool)
-            .await;
-    }
-    Json(serde_json::json!({"success": true}))
-}
-
-// Sign-up calls the same issuance path internally; this route exists for resends.
-// Rate limit it per address and per IP (3 per hour is reasonable) — it sends mail on demand.
-async fn verify_email_send(
-    State(pool): State<PgPool>,
-    Json(req): Json<VerifyEmailSendRequest>,
-) -> impl IntoResponse {
-    let email = normalize_email(&req.email);
-
-    let row = sqlx::query_as::<_, (String,)>("SELECT id FROM users WHERE email = $1")
-        .bind(&email)
-        .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
-
-    if let Some((user_id,)) = row {
-        if let Ok(raw_token) = issue_verification_token(
-            &pool, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
-        ).await {
-            send_verification_link(&email, PURPOSE_VERIFY_EMAIL, &raw_token);
+        // Zero rows is success: the session is already gone. An error is not, because the
+        // session is still live; say so and let the client keep its token and retry.
+        if let Err(err) = sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+            .bind(hash_token(&token))
+            .execute(&state.pool)
+            .await
+        {
+            return server_error("sign-out: delete session", err);
         }
     }
+    Json(SuccessResponse { success: true }).into_response()
+}
 
-    // Always 200, with the same body whether or not the address has an account — this
-    // endpoint must not reveal which addresses are registered.
+// Sign-up issues the first link itself; this route exists for resends.
+// Rate limit it per address and per IP (3 per hour is reasonable) — it sends mail on demand.
+async fn verify_email_send(
+    State(state): State<AuthState>,
+    JsonBody(req): JsonBody<VerifyEmailSendRequest>,
+) -> Response {
+    let email = normalize_email(&req.email);
+
+    // Always the same 200, sent without waiting for the lookup: a response that varied with
+    // it, in content, status or time, would tell which addresses have an account.
+    in_background("verify-email link", async move {
+        let row = sqlx::query_as::<_, (String,)>("SELECT id FROM users WHERE email = $1 AND email_verified = false")
+            .bind(&email)
+            .fetch_optional(&state.pool).await?;
+        let Some((user_id,)) = row else { return Ok(()) };
+
+        let mut conn = state.pool.acquire().await?;
+        let raw_token = issue_verification_token(
+            &mut conn, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
+        ).await?;
+        drop(conn); // do not hold a pooled connection while the mail provider is slow
+        state.send_verify_email_link(&email, &raw_token).await
+    });
+
     Json(SuccessResponse { success: true }).into_response()
 }
 
 async fn verify_email_confirm(
-    State(pool): State<PgPool>,
-    Json(req): Json<VerifyEmailConfirmRequest>,
-) -> impl IntoResponse {
+    State(state): State<AuthState>,
+    JsonBody(req): JsonBody<VerifyEmailConfirmRequest>,
+) -> Response {
+    match confirm_email(&state.pool, &hash_token(&req.token)).await {
+        Ok(true) => Json(SuccessResponse { success: true }).into_response(),
+        Ok(false) => error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response(),
+        Err(err) => server_error("verify-email: confirm", err),
+    }
+}
+
+// Spends the token and records the proof in one transaction: if the second write failed on its
+// own, the link would be spent with the address still unconfirmed. False means refused.
+async fn confirm_email(pool: &PgPool, token_hash: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if !lock_token_owner(&mut tx, token_hash).await? {
+        return Ok(false);
+    }
+
     // Look the token up by its hash, and match the purpose so a password-reset link cannot
     // be redeemed here. Consuming is one conditional write gated on consumed_at IS NULL:
     // find-then-update lets two concurrent requests both redeem the same link. A row comes
@@ -507,90 +745,125 @@ async fn verify_email_confirm(
     let consumed = sqlx::query_as::<_, (String, String)>(
         "UPDATE verification_tokens SET consumed_at = now() WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now() RETURNING user_id, email"
     )
-    .bind(hash_token(&req.token)).bind(PURPOSE_VERIFY_EMAIL)
-    .fetch_optional(&pool)
-    .await
-    .unwrap_or(None);
-
-    let Some((user_id, email)) = consumed else {
-        return error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response();
-    };
+    .bind(token_hash).bind(PURPOSE_VERIFY_EMAIL)
+    .fetch_optional(&mut *tx).await?;
+    let Some((user_id, email)) = consumed else { return Ok(false) };
 
     // Bind the address the token was issued for: the proof is about that address, not about
     // whatever the row says now. email_verified stays *out* of this guard — the write records
     // a proof and authorizes nothing, so two honest confirmations must not collide. Zero rows
-    // means the address changed after the link went out: discard the proof.
-    let updated = sqlx::query("UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2")
-        .bind(&user_id).bind(&email)
-        .execute(&pool)
-        .await;
-
+    // means the address changed after the link went out: discard the proof, but still commit,
+    // because a spent link is never revived.
+    //
     // No credential strip here. This link was issued by the very sign-up that set the
     // password, so it confirms that password rather than adopting a stranger's — unlike a
     // magic link, which anyone may request for any address.
-    match updated {
-        Ok(res) if res.rows_affected() == 1 => Json(SuccessResponse { success: true }).into_response(),
-        Ok(_) => error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response(),
-        Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
-    }
+    let updated = sqlx::query("UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2")
+        .bind(&user_id).bind(&email)
+        .execute(&mut *tx).await?;
+
+    tx.commit().await?;
+    Ok(updated.rows_affected() == 1)
 }
 
 // Same contract as /verify-email/send: always 200, rate limit per address and per IP.
 async fn password_reset_request(
-    State(pool): State<PgPool>,
-    Json(req): Json<PasswordResetRequest>,
-) -> impl IntoResponse {
+    State(state): State<AuthState>,
+    JsonBody(req): JsonBody<PasswordResetRequest>,
+) -> Response {
     let email = normalize_email(&req.email);
 
-    let row = sqlx::query_as::<_, (String,)>("SELECT id FROM users WHERE email = $1")
-        .bind(&email)
-        .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
+    in_background("password-reset link", async move {
+        let row = sqlx::query_as::<_, (String,)>("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_optional(&state.pool).await?;
+        let Some((user_id,)) = row else { return Ok(()) };
 
-    if let Some((user_id,)) = row {
-        if let Ok(raw_token) = issue_verification_token(
-            &pool, &user_id, &email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
-        ).await {
-            send_verification_link(&email, PURPOSE_PASSWORD_RESET, &raw_token);
-        }
-    }
+        let mut conn = state.pool.acquire().await?;
+        let raw_token = issue_verification_token(
+            &mut conn, &user_id, &email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
+        ).await?;
+        drop(conn);
+        let link = state.token_link("reset-password", &raw_token);
+        state.send_mail(&email, "Reset your password", format!("Choose a new password:\n{link}")).await
+    });
 
     Json(SuccessResponse { success: true }).into_response()
 }
 
 async fn password_reset_confirm(
-    State(pool): State<PgPool>,
-    Json(req): Json<PasswordResetConfirmRequest>,
-) -> impl IntoResponse {
-    // Validate and hash the new password *before* the token is touched. Only failures after
-    // the consume are unrecoverable, and a too-short password must not burn the link.
-    if req.password.len() < 8 {
-        return error_json(StatusCode::BAD_REQUEST, "invalid password (min 8 chars)").into_response();
+    State(state): State<AuthState>,
+    JsonBody(req): JsonBody<PasswordResetConfirmRequest>,
+) -> Response {
+    // Everything that can reject the new password happens *before* the token is consumed: a
+    // too-short password must not burn the link.
+    if !is_valid_password(&req.password) {
+        return error_json(StatusCode::BAD_REQUEST, "invalid password (8 characters to 1024 bytes)").into_response();
     }
+
+    // Look without consuming, so that a junk token does not cost an argon2 run. Answering early
+    // is safe for a 256-bit random token; a short code would have to spend an attempt first.
+    // The consume in reset_password still decides who wins.
+    let token_hash = hash_token(&req.token);
+    let usable = sqlx::query_as::<_, (bool,)>(
+        "SELECT EXISTS (SELECT 1 FROM verification_tokens WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now())"
+    )
+    .bind(&token_hash).bind(PURPOSE_PASSWORD_RESET)
+    .fetch_one(&state.pool)
+    .await;
+    match usable {
+        Ok((true,)) => {}
+        Ok((false,)) => return error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response(),
+        Err(err) => return server_error("password-reset: look up token", err),
+    }
+
+    // A breach check, if the project has one, goes here.
     let password_hash = match hash_password(&req.password) {
         Ok(h) => h,
-        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+        Err(err) => return server_error("password-reset: hash password", err),
     };
 
-    let mut tx = match pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+    let email = match reset_password(&state.pool, &token_hash, &password_hash).await {
+        Ok(Some(email)) => email,
+        Ok(None) => return error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response(),
+        Err(err) => return server_error("password-reset: write", err),
     };
+
+    in_background("password-reset notice", async move {
+        let text = "The password of your account was just reset and every device was signed out. \
+                    If this was not you, reset it again now.";
+        state.send_mail(&email, "Your password was reset", text.to_string()).await
+    });
+
+    Json(SuccessResponse { success: true }).into_response()
+}
+
+// Consumes the token, replaces the credential and ends every session in one transaction, and
+// returns the address it was proven for. An error rolls all of it back: the old password, the
+// old sessions and a link that still works, never a new password next to the attacker's live
+// session. None means the proof was refused: the token is spent or expired, or it proves an
+// address the row no longer holds.
+async fn reset_password(
+    pool: &PgPool,
+    token_hash: &str,
+    password_hash: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    // The user row first: complete_sign_in locks it for every method, so a sign-in in flight has
+    // either stored its session, which is deleted below, or waits and then re-checks.
+    if !lock_token_owner(&mut tx, token_hash).await? {
+        return Ok(None);
+    }
 
     // Same atomic consume as /verify-email/confirm, with the purpose pinned to this flow so
     // a confirmation link cannot be spent as a reset.
     let consumed = sqlx::query_as::<_, (String, String)>(
         "UPDATE verification_tokens SET consumed_at = now() WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now() RETURNING user_id, email"
     )
-    .bind(hash_token(&req.token)).bind(PURPOSE_PASSWORD_RESET)
-    .fetch_optional(&mut *tx)
-    .await
-    .unwrap_or(None);
-
-    let Some((user_id, email)) = consumed else {
-        return error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response();
-    };
+    .bind(token_hash).bind(PURPOSE_PASSWORD_RESET)
+    .fetch_optional(&mut *tx).await?;
+    let Some((user_id, email)) = consumed else { return Ok(None) };
 
     // If the row was never verified, this reset is the first proof of mailbox control it has
     // ever had. email_verified *is* in this guard — winning the flip is what authorizes the
@@ -599,70 +872,57 @@ async fn password_reset_confirm(
     // /verify-email/confirm.
     let claimed = sqlx::query("UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false")
         .bind(&user_id).bind(&email)
-        .execute(&mut *tx)
-        .await;
-    let claimed_rows = match claimed {
-        Ok(res) => res.rows_affected(),
-        Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
-    };
+        .execute(&mut *tx).await?;
 
-    let now = Utc::now();
-    if claimed_rows == 1 {
+    if claimed.rows_affected() == 1 {
         // Everything this row carried predates the proof and is therefore unproven — the
         // password a planter may have set, a passkey, a linked account. Delete the rows
-        // rather than blanking the hash, then write the new password into a fresh credential
-        // account. All in this transaction, so no caller ever sees a verified row still
+        // rather than blanking the hash; the new password goes into a fresh credential
+        // account below. All in this transaction, so no caller ever sees a verified row still
         // holding credentials that predate the proof.
-        let _ = sqlx::query("DELETE FROM accounts WHERE user_id = $1")
+        sqlx::query("DELETE FROM accounts WHERE user_id = $1")
             .bind(&user_id)
-            .execute(&mut *tx).await;
-
-        let _ = sqlx::query(
-            "INSERT INTO accounts (id, user_id, account_id, provider_id, password_hash, created_at, updated_at) VALUES ($1, $2, $2, 'credential', $3, $4, $4)"
-        )
-        .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&password_hash).bind(now)
-        .execute(&mut *tx).await;
+            .execute(&mut *tx).await?;
     } else {
         // Nothing flipped, which is three different outcomes. Already verified: nothing
-        // predates this proof, so keep the credentials and replace the hash in place. Row
-        // gone, or re-addressed mid-flight: the proof says nothing about it, so mint nothing
+        // predates this proof, so keep the credentials and only replace the password. Row
+        // gone, or re-addressed mid-flight: the proof says nothing about it, so change nothing
         // and answer with the same generic error.
         let row = sqlx::query_as::<_, (bool,)>("SELECT email_verified FROM users WHERE id = $1 AND email = $2")
             .bind(&user_id).bind(&email)
-            .fetch_optional(&mut *tx)
-            .await
-            .unwrap_or(None);
+            .fetch_optional(&mut *tx).await?;
 
-        match row {
-            Some((true,)) => {}
+        if !matches!(row, Some((true,))) {
             // Commit before returning rather than dropping `tx`: the token was consumed
             // inside this transaction and a spent link is never revived, even though the
             // reset itself changes nothing.
-            _ => {
-                let _ = tx.commit().await;
-                return error_json(StatusCode::BAD_REQUEST, "invalid or expired token").into_response();
-            }
+            tx.commit().await?;
+            return Ok(None);
         }
-
-        // The upsert also covers a verified row that carries no credential account yet (an
-        // OAuth-only sign-up asking for a password); the proven mailbox is what authorizes
-        // creating one. accounts is UNIQUE on (provider_id, account_id).
-        let _ = sqlx::query(
-            "INSERT INTO accounts (id, user_id, account_id, provider_id, password_hash, created_at, updated_at) VALUES ($1, $2, $2, 'credential', $3, $4, $4) ON CONFLICT (provider_id, account_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at"
-        )
-        .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&password_hash).bind(now)
-        .execute(&mut *tx).await;
     }
+
+    // The insert half covers the row stripped above and a verified row that carries no
+    // credential account yet (an OAuth-only sign-up asking for a password); the proven mailbox
+    // is what authorizes creating one. accounts is UNIQUE on (provider_id, account_id).
+    sqlx::query(
+        "INSERT INTO accounts (id, user_id, account_id, provider_id, password_hash, created_at, updated_at) VALUES ($1, $2, $2, 'credential', $3, $4, $4) ON CONFLICT (provider_id, account_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at"
+    )
+    .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(password_hash).bind(Utc::now())
+    .execute(&mut *tx).await?;
 
     // A reset is the remedy for a compromised account, so the attacker's session must not
     // survive it. Every session goes, and none is minted — the user signs in again.
-    let _ = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(&user_id)
-        .execute(&mut *tx).await;
+        .execute(&mut *tx).await?;
 
-    if tx.commit().await.is_err() {
-        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-    }
+    // So does everything else that leads back in without the new password. Here that is the
+    // user's other outstanding links; features add their own rows (trusted devices, pending
+    // 2FA challenges, OAuth codes and refresh tokens).
+    sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL")
+        .bind(&user_id)
+        .execute(&mut *tx).await?;
 
-    Json(SuccessResponse { success: true }).into_response()
+    tx.commit().await?;
+    Ok(Some(email))
 }

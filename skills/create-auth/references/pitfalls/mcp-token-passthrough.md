@@ -16,6 +16,8 @@ Each downstream call needs its own credential, minted for that downstream servic
 
 **1. Server-stored upstream credential (most common).** The user previously connected their Google account through your normal app UI; you have a Google refresh token in your DB indexed by `userId`. The MCP tool looks up that refresh token, exchanges it for an access token, and uses *that* against Drive. The MCP token is never forwarded.
 
+Refreshing that stored token has its own traps. Success means a non-empty `access_token` in the body, not a 2xx: GitHub refuses a refresh with **200** and `{"error":"bad_refresh_token"}`. Only a refused grant (`invalid_grant`, `bad_refresh_token`) means "ask the user to reconnect"; a timeout, a 5xx, or `temporarily_unavailable` keeps the row and retries later, and `invalid_client` is your own misconfiguration, so alert instead of disconnecting everyone. Keep the old refresh token when the response omits a new one. If the response carries an ID token, verify it and require the linked account's `iss` and `sub` before writing anything. Full rules, including encryption at rest: `skills/security-best-practice/rules/oauth-oidc.md`.
+
 **2. Token Exchange (RFC 8693).** If you have a token-exchange-capable AS, the MCP server presents its bearer token to the AS and asks for a token bound to the upstream resource. The new token has the right audience and (typically) a narrower scope.
 
 **3. Service-to-service auth.** If the upstream is your own internal service, use service credentials (mTLS, signed JWT with `act` claim for the user) — not the user-facing bearer.
@@ -23,7 +25,7 @@ Each downstream call needs its own credential, minted for that downstream servic
 ```typescript
 // BAD — token passthrough
 async function searchDrive(ctx: McpContext, query: string) {
-  return fetch("https://www.googleapis.com/drive/v3/files?q=" + query, {
+  return fetch("https://www.googleapis.com/drive/v3/files?q=" + encodeURIComponent(query), {
     headers: { Authorization: ctx.req.headers.authorization }, // <-- the incoming MCP token
   });
 }
@@ -31,7 +33,7 @@ async function searchDrive(ctx: McpContext, query: string) {
 // GOOD — mint a fresh credential bound to Drive
 async function searchDrive(ctx: McpContext, query: string) {
   const google = await getStoredGoogleAccessToken(ctx.userId); // refresh if expired
-  return fetch("https://www.googleapis.com/drive/v3/files?q=" + query, {
+  return fetch("https://www.googleapis.com/drive/v3/files?q=" + encodeURIComponent(query), {
     headers: { Authorization: `Bearer ${google.accessToken}` },
   });
 }

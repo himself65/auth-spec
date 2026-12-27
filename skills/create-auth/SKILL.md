@@ -129,7 +129,7 @@ Generate the following core auth using the schema and endpoint specs below.
 
 ### Schema
 
-Create these tables/models:
+Create these tables/models. Every `datetime` is an absolute instant: `timestamptz` / `DateTime(timezone=True)` / `timestamp(..., { withTimezone: true })`, or UTC / epoch integers consistently on an engine without a zoned type. A zone-less column paired with zone-aware code throws on insert or compare, or shifts every expiry by the server's offset. Compute an expiry as `now + duration` on the instant, never by editing local calendar fields (`setMinutes`): in the daylight-saving fall-back hour that stores a value that has already expired (better-auth #12320).
 
 **User**
 | Field | Type | Constraints |
@@ -147,11 +147,14 @@ Create these tables/models:
 |-----------|----------|--------------------------|
 | id | string | primary key |
 | userId | string | foreign key -> User, not null |
-| token | string | unique, not null |
+| tokenHash | string | unique, not null (SHA-256 of the raw token, so a leaked database holds no usable session; the raw value exists only in the response or cookie) |
 | expiresAt | datetime | not null |
 | ipAddress | string | nullable |
 | userAgent | string | nullable |
+| authenticatedAt | datetime | not null, default now (when the user last proved who they are) |
 | createdAt | datetime | default now |
+
+`authenticatedAt` is the only column a freshness check reads. Rotating a session copies it unchanged, because rotation is not authentication: a check on `createdAt` would let any endpoint that rotates the token hand a stolen old session a fresh one. Set it to now only when this request verified a credential that was **already** enrolled; a code from the factor being enrolled does not count, or a thief enrols their own TOTP and becomes fresh.
 
 `ipAddress` and `userAgent` power the "signed-in devices" list (see the Multi-Session feature) and security-notification emails.
 
@@ -161,20 +164,22 @@ Create these tables/models:
 | id | string | primary key |
 | userId | string | foreign key -> User, not null |
 | providerId | string | not null (e.g. "credential") |
-| accountId | string | not null (provider-side user id; = userId for "credential") |
+| accountId | string | not null (provider-side user id; = userId for every local method: "credential", "magic-link", "email-otp", "phone") |
 | passwordHash | string | nullable |
 | createdAt | datetime | default now |
 | updatedAt | datetime | auto-update |
 
 Add a unique constraint on `(providerId, accountId)`. Account lookups must always filter by that full tuple — never by `accountId` alone — so that OAuth providers added later cannot collide across ID spaces (see `references/pitfalls/oauth-account-linking.md`).
 
+**Identifiers must compare exactly.** PostgreSQL and SQLite do by default; do not switch these columns to `citext` / `NOCASE`. MySQL, MariaDB and SQL Server defaults ignore case, and the first two also accents, so `=` can return *someone else's* row (`AbC` and `abc` become one provider account). There, give `email`, `username`, `providerId`, `accountId` and `role` a binary collation: `utf8mb4_0900_bin` on MySQL 8, `utf8mb4_nopad_bin` on MariaDB, `Latin1_General_100_BIN2` on SQL Server. Some engines still ignore trailing spaces, so also compare the fetched value with the requested one in code and treat a mismatch as not found.
+
 **VerificationToken**
 | Field | Type | Constraints |
 |------------|----------|--------------------------|
 | id | string | primary key |
 | userId | string | foreign key -> User, not null |
-| purpose | string | not null (`"verify-email"` or `"password-reset"`) |
-| email | string | not null (the address the token was issued for, lowercased) |
+| purpose | string | not null (`"verify-email"` or `"password-reset"`; `"change-email"` if built) |
+| email | string | not null (the address the token was issued for, lowercased; nullable only if change-email is built) |
 | tokenHash | string | unique, not null (SHA-256 of the raw token) |
 | expiresAt | datetime | not null |
 | consumedAt | datetime | nullable (set atomically on use) |
@@ -188,41 +193,50 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 
 - Body: `{ email, password, name? }`
 - Canonicalize the email **before** validating it (NFKC where the stdlib has it, then trim, then lowercase), then validate the canonical string and store exactly that string — see `references/pitfalls/email-case-normalization.md`
-- Validate the canonical string against a **strict shape**, not a permissive one: a lowercase RFC 5322 dot-atom local part, dot-separated `[a-z0-9-]` domain labels, exactly one `@`, ≤ 254 chars — no quotes, comments, angle brackets, commas, spaces, or non-ASCII (internationalized addresses only if the project deliberately supports them). Anything a mail library could re-parse into a *different* recipient — `a(b)@x`, `"a"@x`, `x<attacker@evil>`, `a,b@x` — is rejected rather than stored. Then validate password length (min 8 chars)
-- Hash password with a strong algorithm (bcrypt, argon2, or scrypt — use whichever is idiomatic for the language)
-- Create User + Account (providerId: "credential", accountId: the new user's id) + Session
-- Record `ipAddress` and `userAgent` on the session (`User-Agent` header; client IP from the trusted proxy header when deployed behind one, otherwise the socket address)
-- **Only when the insert actually created a user**, issue a `"verify-email"` token and send the confirmation link (see `POST /api/auth/verify-email/send`) — nothing else in a password-only build ever sets `emailVerified`, and an account that never proves an identifier is reaped. The duplicate-email path below creates no user, so it sends nothing and leaks nothing
-- Return session token and user (without password)
-- **Email enumeration protection:** If the email already exists, return the same `200 OK` status and same response shape as a successful sign-up — do not return 409 or any error that reveals the email is taken. The response should be indistinguishable from a real sign-up. Implementation: attempt the insert, catch the unique constraint violation, hash the password anyway (to keep timing consistent), and return a fake success with a dummy user ID and token (that won't actually work as a session). This prevents attackers from discovering which emails are registered via the sign-up endpoint.
+- Validate the canonical string against a **strict shape**, not a permissive one: a lowercase RFC 5322 dot-atom local part, dot-separated `[a-z0-9-]` domain labels, exactly one `@`, ≤ 254 chars — no quotes, comments, angle brackets, commas, spaces, or non-ASCII (internationalized addresses only if the project deliberately supports them). Anything a mail library could re-parse into a *different* recipient — `a(b)@x`, `"a"@x`, `x<attacker@evil>`, `a,b@x` — is rejected rather than stored. Then validate password length: min 8 characters, and a maximum — 72 **bytes** of UTF-8 with bcrypt (some libraries silently truncate there, others throw, which is a 500), e.g. 1024 with argon2 or scrypt
+- Hash the password with a strong algorithm (bcrypt, argon2, or scrypt — use whichever is idiomatic for the language), on every valid request and before the insert, so a taken address costs the same time as a free one
+- Create User + Account (providerId: "credential", accountId: the new user's id) + the `"verify-email"` VerificationToken **in one transaction**. A user row that commits without its credential takes the address: every retry is masked as a duplicate, and the person cannot sign in until a password reset or the reaper clears the row. Check the result of every statement — on PostgreSQL an ignored failure aborts the transaction, `COMMIT` then rolls back, and many drivers do not report that
+- **Create no Session and set no cookie.** Both branches, created and duplicate, return the byte-identical `200 { "status": "check_email" }`: no user object, no id, no token. A dummy token would itself be the oracle — present it to `GET /session`, and 401 means the address was already registered. The user signs in after confirming
+- Recognize the duplicate by catching the unique violation **outside** the transaction, by driver error code and only for the email index; any other error is logged and returned as a JSON 500 (see `references/pitfalls/signup-rethrow.md`)
+- After the commit, in the background (see "A uniform body is not enough" below): a created user gets the confirmation link; a duplicate gets a "someone tried to sign up with this address, you already have an account" notice linking to sign-in and password reset, or a returning owner waits for mail that never comes. Never put a confirmation link in that notice: if the existing row is unverified, someone else may have chosen its password. Rate limit per address and per IP
+- This contract needs working mail. When no transport is configured, log one clear warning at boot in development — never the token or the link itself
+- **Documented alternative, chosen openly with the user:** auto-sign-in. Mint the session through `completeSignIn`, accept that sign-up reveals registration, answer a duplicate with an honest `409`, and rate limit it. Never the hybrid (auto-sign-in plus a fake success)
 
 **POST /api/auth/sign-in**
 
-- Body: `{ email, password }`
+- Body: `{ email, password }`. Check that both are present strings **before** any lookup, so a malformed body fails identically for known and unknown accounts
 - Canonicalize the email through the same helper sign-up uses (NFKC, trim, lowercase) before lookup
-- Look up user by email, verify password hash
-- Create new Session (record `ipAddress` and `userAgent` as in sign-up)
+- Run **exactly one** password verification on every path: against the stored hash, or, when the user or the credential is missing, against a dummy hash generated at boot with the same algorithm and cost. Returning early on "no such user" answers in 2 ms instead of 250 and enumerates the user table
+- **Require `emailVerified`.** Unknown address, wrong password, unverified address and suspended account all get the same generic 401, with no side effect: a distinct "verify your email" answer reopens the oracle sign-up closed. The sign-in page shows a "resend confirmation" link to everyone instead (it calls `verify-email/send`)
+- Finish through `completeSignIn(userId, "password")` (Implementation Rules), which returns either a session or a 2FA challenge
+- Record `ipAddress` and `userAgent` on the session. The client IP comes from the one header your proxy overwrites on every request, named in config (`CLIENT_IP_HEADER`), else the socket address — never the leftmost `X-Forwarded-For` entry, which an appending proxy leaves exactly as the client sent it
 - Return session token and user (without password)
-- Return 401 on invalid credentials (generic message, no user enumeration)
 
 **GET /api/auth/session**
 
 - Read session token from Authorization header (Bearer) or cookie
-- Look up session, verify not expired
-- Return user info if valid, 401 if not
-- Set `Cache-Control: no-store` once at the top of the handler — not at each `return`, and on the 401 as well as the 200. Otherwise the browser disk-caches this GET and keeps replaying "signed in" with the cached profile after the session has expired server-side.
+- Look up the session by the SHA-256 of the token, verify not expired, and verify the user is still active (not banned, disabled or deleted), so a missed revocation dies on its next request. With Two-Factor installed, a row with `twoFactorVerified = false` is a pending challenge, not a session: 401 here and `null` in the auth helper
+- Return user info if valid, 401 if not, and 500 on a store error — the client drops its token on a 401
+- Set `Cache-Control: no-store` on every auth response, errors included, in one place (router middleware or a shared wrapper), not at each `return`. Without it the browser disk-caches this GET and keeps replaying "signed in" with the cached profile after the session has expired server-side.
 
 **POST /api/auth/sign-out**
 
-- Read session token
-- Delete session from database
-- Return 200
+- Read session token and delete that session row directly by its hash. Do not go through the auth helper first: it answers `null` during an outage, which would look like "already signed out"
+- Zero rows is still 200 (already gone). A store error is a 5xx JSON response that **leaves the cookie in place**: clearing an `HttpOnly` cookie would throw away the only token a retry could revoke while the session stays live
+- Clear the cookie and return 200 only once the delete succeeded
+
+**POST /api/auth/reauthenticate** (the step-up; build it as soon as a selected feature asks for recent authentication)
+
+- Session only. Body: exactly one of `{ password }`, `{ totpCode }`, or `{ credential }` (an assertion from a passkey this user owns). Throttle per user before comparing, and verify exactly as sign-in does, including the claimed TOTP step and the consumed passkey challenge. If the user has 2FA enabled, refuse `{ password }` alone: a phished password would otherwise be enough to remove the second factor
+- On success `UPDATE session SET authenticated_at = now() WHERE id = $sessionId AND expires_at > now()`; zero rows is a 401. A wrong proof is a 403, because the client drops its token on a 401
+- An account with none of these signs in again. A new sign-in by magic link or code is the "fresh OTP to the proven identifier" the feature files accept
+- Every route that needs recent authentication answers a stale session with `403 { "error": "reauthentication_required" }`, so the client can prompt and retry
 
 **POST /api/auth/verify-email/send**
 
-- Body: `{ email }` (canonicalize through the sign-up helper before lookup). Sign-up calls this internally on success; the route itself exists for resends
+- Body: `{ email }` (canonicalize through the sign-up helper before lookup). Sign-up issues its first token itself; this route exists for resends
 - Delete the user's outstanding `"verify-email"` tokens, then issue one: ≥32 bytes crypto-random, store only its SHA-256, `expiresAt` ≤ 24 h
-- Email the link, built on a **configured** public base URL — never on the request's `Host` / `X-Forwarded-Host`, which the caller controls (reset-link poisoning; see `references/pitfalls/oauth-redirect-request-url.md`). Return 200 **always**, whether or not the address has an account — this endpoint must not reveal which addresses are registered
+- Email the link, built on a **configured** public base URL — never on the request's `Host` / `X-Forwarded-Host`, which the caller controls (reset-link poisoning; see `references/pitfalls/oauth-redirect-request-url.md`). Return 200 **always**, whether or not the address has an account — this endpoint must not reveal which addresses are registered, by body, latency or failure. Issue the token and send the mail in the background (see "A uniform body is not enough" below)
 - Rate limit per address and per IP (3 per hour is reasonable) — it sends mail on demand
 
 **POST /api/auth/verify-email/confirm**
@@ -230,9 +244,9 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 - Body: `{ token }`
 - Hash the presented token, look up by `tokenHash`, and require `purpose = "verify-email"`, unexpired and unconsumed
 - **Consume atomically** — one conditional write gated on `consumedAt IS NULL`, affected-rows checked (see `references/pitfalls/single-use-token-race.md`)
-- Flip `emailVerified` with a conditional write naming the token's `email`: `UPDATE users SET email_verified = true WHERE id = $1 AND email = $2`. Bind the address, and keep the flag itself **out** of this guard — this write records a proof and authorizes nothing destructive (see `references/pitfalls/async-proof-value-binding.md`). Zero rows means the address changed after the link was issued: discard the proof
-- **Exempt from the credential strip.** This link was issued by the very sign-up that set the password, so it confirms that password rather than adopting a stranger's — unlike a magic link, which anyone may request for any address (see `references/pitfalls/pre-account-hijack-strip.md`)
-- Return 200 (generic error on an invalid, expired, consumed, or wrong-`purpose` token)
+- Flip `emailVerified` with a conditional write naming the token's `email`: `UPDATE users SET email_verified = true WHERE id = $1 AND email = $2`. Bind the address, and keep the flag itself **out** of this guard — this write records a proof and authorizes nothing destructive (see `references/pitfalls/async-proof-value-binding.md`). Zero rows means the address changed after the link was issued: discard the proof. Both writes share one transaction that locks the user row first, or this handler and a password reset deadlock: an error rolls the consume back and the link still works, while zero rows commits it
+- **Exempt from the credential strip.** This link was issued by the very sign-up that set the password, so it confirms that password rather than adopting a stranger's — unlike a magic link, which anyone may request for any address (see `references/pitfalls/pre-account-hijack-strip.md`). The residual risk is an owner who confirms a sign-up they never made, so the mail says what the link does: "someone created an account with this address and a password; if that was not you, do not open the link"
+- Return 200 and mint no session (generic error on an invalid, expired, consumed, or wrong-`purpose` token)
 
 **POST /api/auth/password-reset/request**
 
@@ -242,29 +256,49 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 **POST /api/auth/password-reset/confirm**
 
 - Body: `{ token, password }`
-- **Validate the new password before touching the token.** A rejected password must not burn the link — only failures that happen after the consume are unrecoverable (see `references/pitfalls/single-use-token-race.md`)
-- Hash the presented token, look up by `tokenHash`, require `purpose = "password-reset"`, unexpired and unconsumed, then consume it atomically
-- If the row's `emailVerified` is still false, this reset is the first proof of mailbox control it has ever had: claim and strip it in the same transaction (see `references/pitfalls/pre-account-hijack-strip.md`) — everything on a never-verified row is unproven, including a planted passkey. Then write the new password into a freshly created credential Account, since the strip deleted the old one
-- Otherwise update the existing credential Account's `passwordHash` in place
-- **Revoke every session for that user** — a reset is the remedy for a compromised account, so the attacker's session must not survive it. Do not mint a new one; require a fresh sign-in
+- Do it in this order:
+  1. **Validate the new password before touching the token.** A rejected password must not burn the link (see `references/pitfalls/single-use-token-race.md`)
+  2. Hash the presented token and look it up by `tokenHash` **without** consuming it; reject an unknown, expired, consumed or non-`"password-reset"` token before paying for a password hash. That early answer is safe because the token is 256-bit random; a reset by 6-digit code must reserve an attempt instead
+  3. Run the breach check if that feature is enabled, then hash the new password
+  4. In **one transaction**: lock the user row (see "Revocation" under Implementation Rules), consume the token atomically (still the gate that picks one winner), write the credential, then revoke. An *error* rolls everything back, leaving the old password, the old sessions and a usable link — never a new password with the attacker's session still alive. A *refused proof* (the row no longer holds the token's `email`) commits the consume and changes nothing else
+  5. After the commit: purge cached sessions, then send the "your password was reset" mail in the background
+- The credential write: if the row's `emailVerified` is still false, this reset is the first proof of mailbox control it has ever had, so claim and strip it (see `references/pitfalls/pre-account-hijack-strip.md`) — everything on a never-verified row is unproven, including a planted passkey — and write the new password into a freshly created credential Account, since the strip deleted the old one. Otherwise update the existing credential Account's `passwordHash` in place (create the Account if the user never had a password)
+- The revocation: delete **every session** for that user, and everything else that lets someone back in without the new password — pending 2FA challenges, every other unspent VerificationToken of the user whatever its purpose (a change-email link an intruder requested earlier would move the account to their inbox), trusted-device rows, and OAuth/MCP grants (authorization codes, refresh and access tokens), where those features are installed. A grant made during a compromise hangs off no session the reset deletes. On an already-verified account do not silently delete passkeys, API keys or linked accounts: list them in the mail so the owner can remove any they do not recognize
+- Do not mint a new session; require a fresh sign-in
 - Return 200
+
+**Changing the email address** (build it only if the project needs it, but then exactly like this; it is also how a phone-only user adds a first address)
+
+- `POST /api/auth/change-email/request`, body `{ email }`: needs a session with a recent `authenticatedAt`. Canonicalize and validate the new address, then issue a VerificationToken with `purpose = "change-email"`, `email` = the current address (NULL if the account has none) and `newEmail` = the new one (add that nullable column). `User` does not change yet. Mail the link to the **new** address and a notice to the old one, if there is one and it is not a placeholder, and when the new address is already taken send no link but answer the same 200. A typed code instead of a link is keyed on `(userId, newEmail)`
+- `POST /api/auth/change-email/confirm`, body `{ token }`: in one transaction lock the user row, consume the token and run `UPDATE users SET email = $newEmail, email_verified = true WHERE id = $userId AND email IS NOT DISTINCT FROM $currentEmail` (`<=>` on MySQL, `IS` on SQLite: with a plain `=` a NULL address never matches), then delete the user's other outstanding tokens and other sessions. Zero rows, or a unique violation because someone else took the address, gives the same generic failure as an expired token. If the request carries a session of a different user, reject it
+- Bind to `userId`, never look the account up by address: once the old address is released and registered by someone else, a stale link would act on *their* account (better-auth GHSA-hwq2-v29r-p69r). The link proves an inbox, not the account, so it never creates a session
 
 ### Implementation Rules
 
-- **Write all auth code by hand.** Do NOT use auth libraries (better-auth, next-auth, Auth.js, lucia, passport, etc.). The only external dependencies allowed are: the web framework itself, the database/ORM layer, and a password hashing library (bcrypt, argon2, scrypt). Everything else — session management, token generation, route handlers — must be written directly. Keep it minimal.
-- Use crypto-random IDs for all primary keys and session tokens — use the idiomatic method for the language (`crypto.randomUUID()`, `uuid.New()`, `Uuid::new_v4()`, `secrets.token_hex()`, etc.)
+- **Write all auth code by hand.** Do NOT use auth libraries (better-auth, next-auth, Auth.js, lucia, passport, etc.). The only external dependencies allowed are: the web framework itself, the database/ORM layer, a password hashing library (bcrypt, argon2, scrypt), the logger the project already uses or its ecosystem's standard one (`tracing`, `slog`), and a protocol library that a selected feature file names (WebAuthn in `passkey.md`, TOTP in `two-factor.md`). Everything else — session management, token generation, route handlers — must be written directly. Keep it minimal.
+- Use crypto-random IDs for all primary keys, in the language's idiomatic form (`crypto.randomUUID()`, `uuid.New()`, `Uuid::new_v4()`, `uuid4()`), and 32 crypto-random bytes for session and link tokens (`randomBytes(32)`, `secrets.token_urlsafe(32)`, `crypto/rand`)
 - Hash passwords with a strong algorithm — use what's standard for the ecosystem (bcrypt, argon2, scrypt, libsodium, etc.)
-- Never log or expose password hashes
+- Never log or expose password hashes or raw tokens, and log a store error by name and code rather than as-is: ORM messages carry the SQL with its bound parameters
 - Use constant-time comparison for password verification (the hashing library handles this)
 - Set session expiry to 7 days by default
 - Return generic "Invalid credentials" on sign-in failure — do not reveal whether the email exists
 - **Canonicalize emails at the boundary, then validate the canonical string**: every email arriving in any request (core endpoints and feature endpoints alike, and an address arriving in an IdP profile or claim) goes through one helper — NFKC-normalize where the standard library offers it (`String.prototype.normalize`, `unicodedata.normalize`, `java.text.Normalizer`), trim, lowercase — **before** any validation, lookup, or insert, and only the canonical form is stored. Validation runs on that string, never on the raw input: an address holding a fullwidth `＠` (U+FF20) passes a single-`@` check on the raw bytes, then a mail library that normalizes recipients on its own sees two separators and delivers the sign-in link somewhere else (CWE-180, validate-before-canonicalize; Auth.js shipped it as GHSA-7rqj-j65f-68wh). The string you validated is the string you store and the string you hand to the mailer — which is also why the shape check is strict (lowercase dot-atom, see sign-up): a mailer that re-parses `a(b)@x` or `x<attacker@evil>` into a different recipient breaks that promise even after perfect canonicalization. Reject non-ASCII outright unless the project deliberately supports internationalized addresses — that is what closes the homoglyph hole in a language without stdlib NFKC (Go, Rust). Never compensate at query time with `LOWER()`/`ILIKE`
 - **Never synthesize a routable email**: if a sign-up path has no email (Phone Number), prefer making the `email` column nullable. If it must stay non-null, mint the placeholder under the RFC 6761 reserved `.invalid` TLD, namespaced by source — `<stable-identifier>@<source>.placeholder.invalid` — never a domain anyone can receive mail at. A placeholder is never itself a proven identifier: leave `emailVerified` false permanently, never send mail to it, and let `phoneVerified` carry that account's proof. **A row is _phone-only_ — the qualifier the reaper and the enrolment gate below both hinge on — exactly when its `email` is NULL or such a `*.placeholder.invalid` placeholder; on a row holding a real address only `emailVerified` counts as proof.** The `create or find User` step in Magic Link and Email OTP must skip placeholder rows — otherwise a magic link requested for a guessed placeholder address signs the attacker in as that user. Trading a placeholder for a real address requires a full verification cycle.
-- **Consume single-use tokens atomically**: any single-use credential a feature adds (OTP codes, magic-link/reset tokens, 2FA and passkey challenges, invitations, authorization codes) must be consumed with a single conditional write, not find-then-update — in a database that is `UPDATE … WHERE consumed_at IS NULL` / `DELETE … RETURNING` with the row count checked; in a KV store it is `getAndDelete`, never `get` followed by `delete`. Counters that gate anything (attempt caps, lockouts, rate limits) are bumped with an atomic `increment`, never read-modify-write — see `references/pitfalls/single-use-token-race.md` and the interface in `references/features/kv-cache.md`
-- **Reap the rows that never prove an identifier**: `emailVerified` is read as an authorization input (`references/features/organization.md` gates invitation acceptance on it, and the enrolment gate below turns on it), so it is set at exactly one kind of moment — proven control of the mailbox: the core `verify-email/confirm` endpoint, a completed password reset, or a successful magic-link / email-OTP verification. Never set it from an unverified IdP claim. Then, via a scheduled job, delete the accounts that have proven **no** primary identifier at all — no `emailVerified`, and `phoneVerified` rescues a row only when that row is phone-only — on a short TTL (24–72 hours, and never shorter than the verification link's own expiry). A row holding a real, unverified address is reaped even if `phoneVerified` is true, or the job stops clearing exactly what it exists to clear: an unverified row holding an address is a reservation an attacker can make against any address, and it is what makes pre-account hijacking practical.
-- **An unverified account may hold nothing but a password**: sign-up mints a session on a user whose `emailVerified` is still false, and that session proves possession of a password, not of the mailbox. Every endpoint that enrolls a durable authenticator — passkey registration, 2FA enable, API-key creation — must additionally require a proven primary identifier: `emailVerified = true`, or `phoneVerified = true` on a phone-only row as defined above. Otherwise whoever plants an account at an address its owner has not yet claimed leaves behind persistence that outlives the password.
-- **Route every session-minting path through one sign-up gate**: password sign-up/sign-in, magic-link verify, email/phone OTP verify, and any OAuth or embedded one-tap callback all end with "a session now exists for this identity". They must reach the User row through a single shared function that decides whether this identity may register at all, whether its email domain is permitted, and whether it may attach to an existing User. Each feature's "create or find User" step is a call into that function, never its own reimplementation — otherwise the newest passwordless endpoint becomes a back door around the rules sign-up enforces. Where a per-feature setting overlaps the global one the more restrictive value wins: a feature toggle may tighten policy, never loosen it
-- **Prevent email enumeration on sign-up:** When a duplicate email is submitted, return the same status code and response shape as a successful sign-up. Always hash the password (even for duplicates) to prevent timing-based detection. Return a plausible but non-functional fake token and user ID so the response is indistinguishable from a real sign-up.
+- **Consume single-use tokens atomically**: any single-use credential a feature adds (OTP codes, magic-link/reset tokens, 2FA and passkey challenges, invitations, authorization codes) must be consumed with a single conditional write, not find-then-update — in a database that is `UPDATE … WHERE consumed_at IS NULL` / `DELETE … RETURNING` with the row count checked; in a KV store it is `getAndDelete`, never `get` followed by `delete`. Counters that gate anything (attempt caps, lockouts, rate limits) are bumped with an atomic `increment`, never read-modify-write, and an attempt is **reserved, and that write committed, before** the code is compared, or a parallel burst is compared while the counter still reads 0 — see `references/pitfalls/single-use-token-race.md` and the interface in `references/features/kv-cache.md`
+- **Reap the rows that never prove an identifier**: `emailVerified` is read as an authorization input (`references/features/organization.md` gates invitation acceptance on it, and the enrolment gate below turns on it), so it is set at exactly one kind of moment — proven control of the mailbox: the core `verify-email/confirm` endpoint, a completed password reset, a successful magic-link / email-OTP verification, or a change-email link opened from the new inbox. Never set it from an unverified IdP claim. Then, under the opaque sign-up contract (an auto-sign-in build has unverified users with real data: ask the user before adding a job that deletes them), via a scheduled job, delete the accounts that have proven **no** primary identifier at all — no `emailVerified`, and `phoneVerified` rescues a row only when that row is phone-only — on a short TTL (24–72 hours, and never shorter than the verification link's own expiry). A row holding a real, unverified address is reaped even if `phoneVerified` is true, or the job stops clearing exactly what it exists to clear: an unverified row holding an address is a reservation an attacker can make against any address, and it is what makes pre-account hijacking practical.
+- **Every session is minted by one function, `completeSignIn(userId, method)`.** Password sign-in, magic link, email/phone OTP, passkey, OAuth or one-tap callback, and a passed 2FA challenge (through its internal tail) all end there; the raw `createSession` insert is private to it, and wherever a feature file says "create Session" it means this call. A handler that inserts its own Session row turns 2FA into password-only 2FA. In one transaction, in this order:
+  1. **The account is active.** Re-read the user row with a lock (`FOR SHARE` / `FOR UPDATE`) and refuse a banned, disabled or deleted user, so a ban that commits between check and insert cannot miss the new session. A check in each endpoint is skipped by the next route, or by a job with no request context (better-auth #12100)
+  2. **The credential is unchanged.** For `"password"`, re-read the credential row `FOR SHARE` and require the same hash that was just verified. The verification itself runs before the transaction, because it is slow; without this re-read, a sign-in still inside bcrypt when a reset commits inserts its session afterwards and survives the reset
+  3. **2FA.** If the user has it enabled and `method` does not already satisfy it, return a challenge and mint nothing. Only a passkey whose user verification was required **and** checked satisfies it (or a live trusted-device row for this user, see `references/features/two-factor.md`); skipping it for a federated IdP is an explicit per-provider setting, off by default; a channel is never the second factor for itself
+  4. Insert the Session with `authenticatedAt = now`
+
+  A credential strip (`references/pitfalls/pre-account-hijack-strip.md`) runs **before** this call, or a planted TwoFactor row locks out the real owner. Everything that means "this user signed in" runs **after** a real session exists: guest-account merge, handoff codes, trusted-device cookie, "new sign-in" mail. better-auth issued a desktop handoff code while the second factor was still owed (GHSA-9p5w-h4pr-fcrc)
+- **Revocation locks the user row first and deletes sessions last.** Password reset, password change and ban lock the **user** row, write the credential or the ban, then delete sessions, in one transaction. That is the one row `completeSignIn` locks for *every* method: a 2FA challenge or magic link in flight never reads the credential row, so a reset that writes only the credential misses the session it is about to insert. Lock with `SELECT … FOR UPDATE`; on PostgreSQL use `FOR NO KEY UPDATE`, which does not deadlock with the foreign-key check of a concurrent insert; on SQLite `BEGIN IMMEDIATE` stands in. Every transaction that mints or deletes sessions takes its locks in the same order (user, then credential and TwoFactor, then tokens and sessions), or a ban and a sign-in deadlock and the ban may be the one rolled back. Sessions held in a KV store or in stateless tokens have no row to lock: stamp each with a per-user `sessionEpoch`, read together with the credential, that every bulk revocation increments and every validation compares. A per-user `createdAt` cutoff is simpler but misses a sign-in still in flight (`references/features/kv-cache.md`)
+- **The auth helper says who is calling and how**: it returns `{ userId, via: "session" | "api-key", sessionId?, scopes? } | null`, never a bare user. Routes accept sessions only by default and opt in to keys by naming the scope they need. Credential, account, session and key management routes never accept a key, whatever its scopes (403), or a leaked read-only key mints an unscoped one. A key-authenticated request never creates, refreshes or returns a session or its cookie, which would outlive the deleted key (better-auth #13182)
+- **Enrolling an authenticator needs a proven identifier and a recent sign-in.** Adding or removing a passkey or second factor, creating an API key, and changing the email or password each require (a) a proven primary identifier — `emailVerified = true`, or `phoneVerified = true` on a phone-only row as defined above — so nobody plants persistence on an address its owner has not claimed yet, and (b) `authenticatedAt` within the last 15 minutes, or a step-up now through `/reauthenticate` (password, current TOTP code, existing passkey, or a fresh OTP to the proven identifier). A verified identifier says the account is real, not that the caller is its owner: without (b) an old stolen session enrols its own passkey and passes every later check
+- **Resolve every identity through one sign-up gate**: password sign-up, magic-link verify, email/phone OTP verify, and any OAuth or embedded one-tap callback must reach the User row through a single shared function that decides whether this identity may register at all, whether its email domain is permitted, and whether it may attach to an existing User; then they call `completeSignIn`. Each feature's "create or find User" step is a call into that function, never its own reimplementation — otherwise the newest passwordless endpoint becomes a back door around the rules sign-up enforces. Where a per-feature setting overlaps the global one the more restrictive value wins: a feature toggle may tighten policy, never loosen it
+- **A uniform body is not enough: the branches must cost and fail the same.** Work that happens only for an existing (or only for a new) address leaks by latency, and by status code when it fails: a mail outage that yields 500 for registered addresses and 200 for the rest is an oracle. On every endpoint that hides existence (sign-up, `verify-email/send`, `password-reset/request`, magic-link and OTP send), do that work off the response path — a queue, `waitUntil`, or a background task the runtime guarantees to finish, not a bare floating promise on serverless — catch and log its errors, and return the same body on every branch. Send only after the row behind the link has committed; if it was not stored, send nothing
+- **The write decides the response.** Never discard the result of a security write (`let _ =`, an unchecked `Exec`, an empty `catch`). Sign-out, revoke, ban and delete report success only after every store confirmed it (zero rows is fine, an error is a 5xx), and a session token is returned only after its row is stored (see `references/pitfalls/api-error-handling.md`)
 - Follow the project's existing code style, file structure, and patterns
 - If the language has a strong type system (Rust, Go, C++, etc.), define proper types/structs for request/response bodies — do not use untyped maps
 
@@ -280,19 +314,19 @@ Before generating code, read **all** files in `references/pitfalls/` and follow 
 
 | Pitfall                                 | Reference file                                      |
 | --------------------------------------- | --------------------------------------------------- |
-| API routes must catch DB errors         | `references/pitfalls/api-error-handling.md`         |
-| Sign-up catch must not re-throw         | `references/pitfalls/signup-rethrow.md`             |
-| Auth helpers return `null`, never throw or a truthy error | `references/pitfalls/auth-helpers-no-throw.md` |
-| Client must handle non-JSON             | `references/pitfalls/client-json-parsing.md`        |
+| API routes catch DB errors and never report a failed write as done | `references/pitfalls/api-error-handling.md`         |
+| Sign-up: one opaque reply, duplicates recognized by error code, no re-throw | `references/pitfalls/signup-rethrow.md`             |
+| Auth helpers return a typed principal or `null`, never throw or a truthy error | `references/pitfalls/auth-helpers-no-throw.md` |
+| Client handles non-JSON; only a 401 means signed out | `references/pitfalls/client-json-parsing.md`        |
 | OAuth redirect must not use request.url | `references/pitfalls/oauth-redirect-request-url.md` |
 | API key hash/gen must not be duplicated | `references/pitfalls/api-key-shared-utils.md`       |
 | MCP tokens must be audience-bound       | `references/pitfalls/mcp-token-audience.md`         |
 | MCP must not pass tokens upstream       | `references/pitfalls/mcp-token-passthrough.md`      |
 | MCP 401 / recoverable 403 need `resource_metadata` | `references/pitfalls/mcp-www-authenticate.md` |
 | MCP `.well-known` must mount at root    | `references/pitfalls/mcp-discovery-mounting.md`     |
-| Single-use tokens consume atomically    | `references/pitfalls/single-use-token-race.md`      |
+| Single-use tokens consume atomically; attempts are reserved before comparing | `references/pitfalls/single-use-token-race.md`      |
 | Emails canonicalize, then validate       | `references/pitfalls/email-case-normalization.md`   |
-| Set-Cookie must survive error paths     | `references/pitfalls/set-cookie-on-error.md`        |
+| Set-Cookie must survive error paths, and match what the store did | `references/pitfalls/set-cookie-on-error.md`        |
 | OAuth links key on provider+account id  | `references/pitfalls/oauth-account-linking.md`      |
 | Passwordless sign-in strips credentials | `references/pitfalls/pre-account-hijack-strip.md`   |
 | Async proofs bind to the value proven   | `references/pitfalls/async-proof-value-binding.md`  |

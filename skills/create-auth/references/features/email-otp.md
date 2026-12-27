@@ -9,9 +9,9 @@ Passwordless authentication via one-time codes sent to email.
 |-----------|----------|------------------------------------|
 | id        | string   | primary key                        |
 | userId    | string   | foreign key -> User, nullable (for sign-up flows) |
-| email     | string   | not null (stored in canonical form) |
-| codeHash  | string   | not null (salted SHA-256 of the 6-digit code) |
-| attempts  | int      | default 0 (failed verifications)   |
+| email     | string   | **unique**, not null (stored in canonical form; unique on `(purpose, email)` if the table also serves other flows) |
+| codeHash  | string   | not null (salted SHA-256 of the 6-digit code, stored as `salt:hash`) |
+| attempts  | int      | not null, default 0 (attempts spent, right or wrong) |
 | expiresAt | datetime | not null (default: 10 minutes)     |
 | createdAt | datetime | default now                        |
 
@@ -20,19 +20,19 @@ Passwordless authentication via one-time codes sent to email.
 **POST /api/auth/email-otp/send**
 - Body: `{ email }` (canonicalize through the shared helper — NFKC, trim, lowercase — before any lookup; see `references/pitfalls/email-case-normalization.md`)
 - Generate a 6-digit numeric code (crypto-random)
-- Store the salted SHA-256 hash of the code (never the raw code) with 10-minute expiry
-- Send code via email (use the project's email service)
+- Store the salted SHA-256 hash of the code (never the raw code) with 10-minute expiry, through the upsert under Implementation Rules
+- Send code via email (use the project's email service) in the background: a slow or failed send is logged and never changes the response
 - Return 200 (always — do not reveal whether email exists)
 - Rate limit: max 3 requests per email per 10 minutes
 
 **POST /api/auth/email-otp/verify**
 - Body: `{ email, code }` (canonicalize the email as in send)
-- Look up the most recent unexpired code row for this email
-- Increment `attempts` atomically; after 5 failures delete the row and require a new send
-- Compare hashes constant-time; on success **consume the row atomically** (conditional delete gated on affected rows — see `references/pitfalls/single-use-token-race.md`) so concurrent verifies mint at most one session
-- If consumed and no User exists for this email: create User + Account (providerId: "email-otp") with `emailVerified = true`, create Session, return token + user
-- If consumed and a User already exists with `emailVerified = false` **and has proven no other identifier** (`phoneVerified` false): that row may have been planted by someone who never proved control of the address — claim and strip it in one transaction (see `references/pitfalls/pre-account-hijack-strip.md`), then create Account (providerId: "email-otp") + Session. If it already carries a verified phone it is an established account, not a plant: return the generic 401 and let the owner attach the address from an authenticated session
-- If consumed and a User already exists with `emailVerified = true`: this is the proven owner — do not strip, leave every Account, Passkey and TwoFactor row intact; upsert this feature's Account on `(providerId, accountId)`, create Session, return token + user
+- **Reserve the attempt in a write that commits on its own, then compare** (a rollback on the 401 path would refund the guess): `UPDATE email_verification_code SET attempts = attempts + 1 WHERE email = $1 AND attempts < 5 AND expires_at > now() RETURNING id, code_hash`. No row means exhausted, expired or never sent: return the generic 401 without looking at the code. Counting only after a mismatch lets a parallel burst compare thousands of guesses while the counter still reads 0
+- Compare against the returned hash, constant-time; on a match **consume the row atomically** — `DELETE … WHERE id = $1 AND code_hash = $2`, affected rows checked (`references/pitfalls/single-use-token-race.md`) — so concurrent verifies mint at most one session
+- If consumed and no User exists for this email: create User + Account (providerId: "email-otp", accountId: the user's id, not the address, which can change hands) with `emailVerified = true`
+- If consumed and a User already exists with `emailVerified = false` **and has proven no other identifier** (`phoneVerified` false): that row may have been planted by someone who never proved control of the address — claim and strip it in one transaction (see `references/pitfalls/pre-account-hijack-strip.md`), then create Account (providerId: "email-otp"). If it already carries a verified phone it is an established account, not a plant: return the generic 401 and let the owner attach the address from an authenticated session
+- If consumed and a User already exists with `emailVerified = true`: this is the proven owner — do not strip, leave every Account, Passkey and TwoFactor row intact; upsert this feature's Account on `(providerId, accountId)`
+- Every branch that resolved a user finishes with `completeSignIn(userId, 'email-otp')` and returns what it returns: token + user, or a 2FA challenge when the user has 2FA enabled (`references/features/two-factor.md`). It also refuses a banned or disabled account. Never insert a Session here
 - If invalid or expired: return 401 with generic error
 
 ## Implementation Rules
@@ -40,12 +40,15 @@ Passwordless authentication via one-time codes sent to email.
 - Codes MUST be 6 digits, zero-padded (e.g., "003847")
 - Generate with crypto-random, not Math.random
 - Each code is single-use — consume with one conditional write (affected-rows check), never find-then-delete
-- Delete all previous codes for the same email when generating a new one
+- **One live code per target, enforced by the database.** Issue with one upsert: `INSERT … ON CONFLICT (email) DO UPDATE SET id = EXCLUDED.id, code_hash = EXCLUDED.code_hash, attempts = 0, expires_at = EXCLUDED.expires_at, created_at = now()` (`ON DUPLICATE KEY UPDATE` on MySQL). Delete-then-insert leaves two rows when two sends overlap: one email carries a dead code, and once the newer row is consumed the older one works again with a fresh attempt budget. Resetting `attempts` on resend is safe only because sends are rate limited per address
+- The final delete names the row it checked (`id` **and** `code_hash`), so a slow check of the old code cannot remove one sent meanwhile. Never consume a row and write it back to record a wrong guess: that is how a used code comes back to life
+- If the verifier itself errors, answer 500 and give the attempt back with an atomic decrement
+- **An "is this code right?" step is a guess.** If the UI checks a code before the final call (say, before asking for a new password), that endpoint makes the same reservation; better-auth's let parallel guesses exceed the limit (GHSA-2f9c-7xj7-gh55). Here a correct check leaves the row usable but still costs one attempt
 - Constant-time comparison for code verification
 - Do not reveal in error messages whether the email exists
 - On successful verification, resolve the User through the shared sign-up gate in `SKILL.md`'s Implementation Rules rather than inserting one here; if it permits a new account, create User + Account (providerId: "email-otp") with `emailVerified = true`
 - Never send to, resolve, or create against a synthesized placeholder address (`*.placeholder.invalid`, see `references/features/phone-number.md`) — treat a request for one as a no-op that still returns the generic success response
-- If the User already exists and is still unverified, use the single-transaction claim-and-strip of `references/pitfalls/pre-account-hijack-strip.md` — nothing that predates this proof (password, passkey, session) may survive it. That strip deletes every Account row, so create this feature's own Account (providerId: "email-otp") after it and before minting the Session. On an already-verified row no strip runs and the Account may already exist — upsert on `(providerId, accountId)` rather than blind-inserting, or the second passwordless sign-in violates the unique constraint
+- If the User already exists and is still unverified, use the single-transaction claim-and-strip of `references/pitfalls/pre-account-hijack-strip.md` — nothing that predates this proof (password, passkey, session) may survive it. That strip deletes every Account row, so create this feature's own Account (providerId: "email-otp") after it and before `completeSignIn`. On an already-verified row no strip runs and the Account may already exist — upsert on `(providerId, accountId)` rather than blind-inserting, or the second passwordless sign-in violates the unique constraint
 
 ## Best Practices (Industry Consensus)
 
@@ -62,7 +65,7 @@ Passwordless authentication via one-time codes sent to email.
   shorter windows reduce brute-force exposure.
 
 ### Attempt Limits
-- **3-5 failed attempts per code**, then invalidate it and require a new send
+- **3-5 attempts per code**, then invalidate it and require a new send
   (OWASP recommends 3). This caps brute-force probability to ~0.3% for a 6-digit code.
 - Optionally apply a temporary lockout (30-60 s) after exhausting attempts.
 
@@ -82,7 +85,6 @@ Passwordless authentication via one-time codes sent to email.
   (OWASP Authentication Cheat Sheet).
 
 ### Cleanup
-- Delete all previous codes for the same email when generating a new one.
 - Purge expired codes via a periodic cron job or lazy cleanup (check-and-delete on the
   next request for that email). Avoid unbounded table growth.
 
