@@ -120,11 +120,14 @@ async function confirmReset(raw, newPassword) {
   if (newPassword.length < 8 || newPassword.length > 128) {
     throw new HttpError(400, 'Password does not meet requirements');
   }
-  if (!(await db.resetToken.findFirst({ where: live() }))) throw invalid(); // junk never costs a hash
+  const found = await db.resetToken.findFirst({ where: live() }); // junk never costs a hash
+  if (!found) throw invalid();
   if (await isBreached(newPassword)) throw new HttpError(400, 'Password appears in known breaches');
   const passwordHash = await hashPassword(newPassword);
 
   const userId = await db.$transaction(async (tx) => {
+    // The user row before the token, like every other write to this user, or two of them deadlock.
+    await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${found.userId} FOR NO KEY UPDATE`;
     // Still the gate: of two concurrent requests, exactly one sees count === 1.
     const consumed = await tx.resetToken.updateMany({ where: live(), data: { consumedAt: new Date() } });
     if (consumed.count !== 1) return null;

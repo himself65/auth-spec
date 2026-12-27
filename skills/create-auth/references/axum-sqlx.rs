@@ -3,7 +3,7 @@
 
 // --- Cargo.toml dependencies ---
 // axum = "0.8"
-// sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono"] }
+// sqlx = { version = "0.8.4", features = ["runtime-tokio", "postgres", "uuid", "chrono"] }
 // argon2 = "0.5"
 // uuid = { version = "1", features = ["v4"] }
 // chrono = { version = "0.4", features = ["serde"] }
@@ -309,6 +309,11 @@ const PURPOSE_PASSWORD_RESET: &str = "password-reset";
 const VERIFY_EMAIL_DURATION_HOURS: i64 = 24;
 const PASSWORD_RESET_DURATION_MINUTES: i64 = 30;
 
+// Starts every transaction in this file. The level is pinned because the database's default may
+// be stricter: at REPEATABLE READ a password reset that waited for a sign-in does not see the
+// session it inserted, and leaves it alive.
+const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 // Drops the user's outstanding tokens for this purpose and issues one fresh 32-byte token.
 // Only its SHA-256 is stored; the raw value is returned to the caller, goes straight into the
 // emailed link, and is never written down. Call it in a transaction: it locks the user row
@@ -473,7 +478,7 @@ async fn complete_sign_in(
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<Option<(User, String)>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(BEGIN).await?;
 
     // FOR SHARE: a ban or deletion that commits first is seen here, and one that comes later
     // waits for this transaction and then finds the new session to delete.
@@ -583,7 +588,7 @@ async fn create_user(
 ) -> Result<String, sqlx::Error> {
     let user_id = Uuid::new_v4().to_string();
     let now = Utc::now();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(BEGIN).await?;
 
     sqlx::query(
         "INSERT INTO users (id, email, name, email_verified, created_at, updated_at) VALUES ($1, $2, $3, false, $4, $4)"
@@ -712,7 +717,7 @@ async fn verify_email_send(
             .fetch_optional(&state.pool).await?;
         let Some((user_id,)) = row else { return Ok(()) };
 
-        let mut tx = state.pool.begin().await?;
+        let mut tx = state.pool.begin_with(BEGIN).await?;
         let raw_token = issue_verification_token(
             &mut tx, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
         ).await?;
@@ -737,7 +742,7 @@ async fn verify_email_confirm(
 // Spends the token and records the proof in one transaction: if the second write failed on its
 // own, the link would be spent with the address still unconfirmed. False means refused.
 async fn confirm_email(pool: &PgPool, token_hash: &str) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(BEGIN).await?;
     if !lock_token_owner(&mut tx, token_hash).await? {
         return Ok(false);
     }
@@ -783,7 +788,7 @@ async fn password_reset_request(
             .fetch_optional(&state.pool).await?;
         let Some((user_id,)) = row else { return Ok(()) };
 
-        let mut tx = state.pool.begin().await?;
+        let mut tx = state.pool.begin_with(BEGIN).await?;
         let raw_token = issue_verification_token(
             &mut tx, &user_id, &email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
         ).await?;
@@ -852,7 +857,7 @@ async fn reset_password(
     token_hash: &str,
     password_hash: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with(BEGIN).await?;
 
     // The user row first: complete_sign_in locks it for every method, so a sign-in in flight has
     // either stored its session, which is deleted below, or waits and then re-checks.

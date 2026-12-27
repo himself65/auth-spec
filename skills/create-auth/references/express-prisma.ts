@@ -77,6 +77,9 @@ const prisma = new PrismaClient({
     // it reads back, so a session in any other time zone shifts every timestamptz it touches.
     options: "-c TimeZone=UTC",
   }),
+  // Pinned, because the database's default may be stricter. At REPEATABLE READ a password reset
+  // that waited for a sign-in does not see the session it inserted, and leaves it alive.
+  transactionOptions: { isolationLevel: "ReadCommitted" },
 });
 const router = Router();
 

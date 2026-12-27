@@ -15,6 +15,11 @@
 // Without this line a PostgreSQL error quotes the whole row ("Failing row contains ..."), and
 // Hibernate logs it: password hashes, token hashes and addresses in the log.
 // spring.datasource.hikari.data-source-properties.logServerErrorDetail=false
+//
+// Pinned, because the database's default may be stricter. At REPEATABLE READ a password reset
+// that waited for a sign-in does not see the session it inserted, and leaves it alive.
+// (Hikari's own transaction-isolation setting compares with that default only once, at startup.)
+// spring.datasource.hikari.connection-init-sql=SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
 
 package com.example.auth
 

@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 # hide_parameters: a SQLAlchemy error otherwise prints the bound values, which here are
 # password and token hashes, into whatever log catches the traceback
-engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
+# isolation_level: pinned, because the database's default may be stricter. At REPEATABLE READ a
+# password reset that waited for a sign-in does not see the session it inserted, and leaves it
+# alive
+engine = create_async_engine(
+    os.environ["DATABASE_URL"], hide_parameters=True, isolation_level="READ COMMITTED"
+)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 

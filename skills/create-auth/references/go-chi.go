@@ -315,10 +315,15 @@ func issueVerificationToken(ctx context.Context, tx *sql.Tx, userID, purpose, em
 	return raw, nil
 }
 
+// readCommitted is for every transaction in this file. It is pinned because the database's
+// default may be stricter: at REPEATABLE READ a password reset that waited for a sign-in does
+// not see the session it inserted, and leaves it alive.
+var readCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+
 // reissueVerificationToken is issueVerificationToken in a transaction of its own. The mail
 // must wait until this has returned, so that the link it carries is already committed.
 func (h *AuthHandler) reissueVerificationToken(ctx context.Context, userID, purpose, email string, ttl time.Duration) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	tx, err := h.db.BeginTx(ctx, readCommitted)
 	if err != nil {
 		return "", err
 	}
@@ -436,7 +441,7 @@ var errSignInRefused = errors.New("sign-in refused")
 // by the next method somebody adds. verifiedHash is the stored hash the password was just
 // checked against; other methods pass "".
 func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHash string) (User, string, error) {
-	tx, err := h.db.BeginTx(r.Context(), nil)
+	tx, err := h.db.BeginTx(r.Context(), readCommitted)
 	if err != nil {
 		return User{}, "", err
 	}
@@ -547,7 +552,7 @@ func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 // transaction and returns the raw token. A user row that committed without its credential
 // would hold the address: every retry is answered as a duplicate and nobody can sign in.
 func (h *AuthHandler) createUser(ctx context.Context, req SignUpRequest, passwordHash string) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	tx, err := h.db.BeginTx(ctx, readCommitted)
 	if err != nil {
 		return "", err
 	}
@@ -730,7 +735,7 @@ func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request)
 
 	// One transaction: if the second write failed on its own, or the client hung up between
 	// the two, the link would be spent with the address still unconfirmed.
-	tx, err := h.db.BeginTx(r.Context(), nil)
+	tx, err := h.db.BeginTx(r.Context(), readCommitted)
 	if err != nil {
 		serverError(w, "verify-email: begin", err)
 		return
@@ -898,7 +903,7 @@ var errProofRefused = errors.New("reset token refused")
 // the old password, the old sessions and a link that still works, never a new password
 // next to the attacker's live session.
 func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash string) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	tx, err := h.db.BeginTx(ctx, readCommitted)
 	if err != nil {
 		return "", err
 	}
