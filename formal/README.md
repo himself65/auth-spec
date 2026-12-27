@@ -8,6 +8,13 @@ node formal/check.mjs
 
 It needs Java. It first checks the design, then puts known mistakes back in one at a time and expects each to be caught, so a clean result is not just a model that notices nothing. Add `3` to run three requests at a time as well.
 
+```bash
+node formal/compare.mjs
+node --test formal/flows.test.mjs
+```
+
+The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows. `pnpm formal` runs all three.
+
 ## What it covers
 
 **Requests:** password sign-in, completing a 2FA challenge, magic-link sign-in, confirming an email, password reset, ban, sign-out, and sending each of the three links.

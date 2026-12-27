@@ -423,6 +423,9 @@ Next == \E p \in P : \/ Start(p) \/ DoRead(p) \/ DoBegin(p) \/ DoCommit(p)
 
 Spec == Init /\ [][Next]_vars
 
+(* For compare.mjs: leave out users whose address is not proven yet.       *)
+AlreadyVerified == db[User].verified
+
 ----------------------------------------------------------------------------
 (* What must hold in every reachable state.                                *)
 

@@ -1,0 +1,364 @@
+#!/usr/bin/env node
+// Try every order in which the requests of a flow map can overlap, and print the ones that go wrong.
+//   node check-flows.mjs auth-flows.json              every pair of requests
+//   node check-flows.mjs auth-flows.json --requests 3 also every three; slower
+//   node check-flows.mjs auth-flows.json --json       for a program to read
+// Exit code: 0 nothing found, 1 something found, 2 the map is wrong or a search was cut short.
+// The map is described in references/flow-map.md. No dependencies; Node 18 or later.
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const MAX_STATES = 400_000;
+const DISPLAY = { "for update": "U", "for no key update": "NKU", "for share": "S", "for key share": "KS" };
+
+/** One step, such as "check password for share @ src/login.ts:40". */
+const GRAMMAR = [
+  [/^(begin|commit)$/, (m) => ({ op: m[1] })],
+  [/^lock user( for (?:no key )?update| for (?:key )?share)?$/, (m) => ({ op: "lock-user", mode: DISPLAY[(m[1] ?? " for update").trim()] })],
+  [/^(check|disable|delete) user$/, (m) => ({ op: `${m[1]}-user` })],
+  [/^(read|use|insert) (\w+)$/, (m) => ({ op: m[1], kind: m[2] })],
+  [/^check (\w+)( for (?:no key )?update| for (?:key )?share)?$/, (m) => ({ op: "check", kind: m[1], mode: m[2] && DISPLAY[m[2].trim()] })],
+  [/^delete (other )?(\w+)$/, (m) => ({ op: "delete", kind: m[2], other: Boolean(m[1]) })],
+  [/^replace (\w+)( if unchanged)?$/, (m) => ({ op: "replace", kind: m[1], cas: Boolean(m[2]) })],
+];
+
+export class MapError extends Error {}
+
+export function parseMap(map) {
+  const problems = [];
+  const requests = {};
+  const kinds = {};
+  const kindOf = (name) => (kinds[name] ??= { name, single: false, once: false, kv: false, on: "", ...map.kinds?.[name] });
+  for (const [name, entry] of Object.entries(map.requests ?? {})) {
+    let open = false;
+    const inserted = new Set();
+    const steps = (entry.steps ?? []).map((line) => {
+      const [text, at = ""] = line.split(/\s+@\s+/);
+      const rule = GRAMMAR.find(([pattern]) => pattern.test(text.trim()));
+      if (!rule) return problems.push(`${name}: cannot read the step "${line}"`), { op: "begin" };
+      const step = { ...rule[1](text.trim().match(rule[0])), text: text.trim(), at };
+      if (step.kind) kindOf(step.kind);
+      if (step.op === "replace") kinds[step.kind].single = true;
+      if (step.op === "insert" || step.op === "replace") {
+        if (inserted.has(step.kind)) problems.push(`${name}: writes ${step.kind} twice; split it into two requests`);
+        inserted.add(step.kind);
+      }
+      if (step.op === "begin" ? open : step.op === "commit" && !open) problems.push(`${name}: "${step.op}" out of place`);
+      if (step.op === "begin" || step.op === "commit") open = step.op === "begin";
+      return step;
+    });
+    if (!steps.length) problems.push(`${name}: has no steps`);
+    if (open) problems.push(`${name}: a transaction is never committed`);
+    requests[name] = { name, steps, ends: entry.ends ?? [], keeps: entry.keeps ?? [], leaves: Object.keys(entry.leaves ?? {}) };
+  }
+  if (!Object.keys(requests).length) problems.push("the map has no requests");
+  for (const name of Object.keys(map.kinds ?? {})) if (!kinds[name]) problems.push(`kinds: no step uses "${name}"`);
+  for (const request of Object.values(requests)) {
+    for (const kind of [...request.ends, ...request.keeps, ...request.leaves]) {
+      if (!kinds[kind]) problems.push(`${request.name}: no step uses "${kind}"`);
+    }
+    // What a request ends is policy, so somebody has to say it for every kind.
+    const revokes = request.ends.length || request.steps.some((s) => ["replace", "disable-user", "delete-user"].includes(s.op));
+    const silent = Object.keys(kinds).filter((k) => ![...request.ends, ...request.leaves].includes(k));
+    if (revokes && silent.length) problems.push(`${request.name}: say for each of ${silent.join(", ")} whether it belongs in "ends" or, with the reason, in "leaves"`);
+  }
+  for (const kind of Object.values(kinds)) if (kind.kv && kind.single) problems.push(`${kind.name}: "replace" on a kv kind is not supported`);
+  if (problems.length) throw new MapError(problems.join("\n"));
+  return { kinds, requests };
+}
+
+const conflicts = (a, b) =>
+  a === "U" || b === "U" || (a === "NKU" && b !== "KS") || (b === "NKU" && a !== "KS");
+
+/** Every way the named requests can overlap, breadth first, so the first trace of a problem is a shortest one. */
+export function explore({ kinds, requests }, names, { crashes = true } = {}) {
+  const programs = names.map((name) => requests[name]);
+  const row = (id) => id.slice(0, id.indexOf("#"));
+  // PostgreSQL locks the row, not its version: a replaced password is still the same row.
+  const slot = (id) => (kinds[row(id)].on === "user" ? "user" : kinds[row(id)].single ? row(id) : id);
+  const start = {
+    db: Object.fromEntries(Object.keys(kinds).map((k) => [`${k}#0`, []])), // id -> what its existence rests on
+    user: "on",
+    ended: [], // "id>kind": a finished revocation was meant to end id, and every row of that kind resting on it
+    spent: [], // one-time ids a successful request used
+    off: [], // kinds that may no longer exist, since the account was disabled
+    seen: Object.keys(kinds).map((k) => `${k}#0`),
+    procs: names.map(() => ({ pc: 0, tx: false, ins: {}, del: [], user: null, locks: [], proofs: [], before: null, wrote: false, scan: null, end: null })),
+    bad: [], // the problems in this very state; not part of its identity
+  };
+
+  const visible = (s, p) => {
+    const rows = { ...s.db, ...p.ins };
+    for (const id of p.del) delete rows[id];
+    return rows;
+  };
+  const lock = (p, locks) => { for (const l of locks) if (!p.locks.some((h) => h[0] === l[0] && h[1] === l[1])) p.locks.push(l), p.locks.sort(); };
+  const userSeen = (s, p) => p.user ?? s.user;
+  const ofKind = (rows, kind) => Object.keys(rows).filter((id) => row(id) === kind);
+  const blockers = (s, i, target, mode) =>
+    s.procs.flatMap((q, j) => (j !== i && q.locks.some(([t, m]) => t === target && conflicts(m, mode)) ? [j] : []));
+
+  function publish(s, p) {
+    for (const [id, basis] of Object.entries(p.ins)) if (!p.del.includes(id)) s.db[id] = basis, s.seen.includes(id) || s.seen.push(id);
+    for (const id of p.del) delete s.db[id];
+    if (p.user) s.user = p.user;
+    Object.assign(p, { ins: {}, del: [], user: null, locks: [], tx: false });
+  }
+
+  /** The request is over. A revocation counts once it answers, or once it dies having changed the password or the account. */
+  function finish(s, i, how) {
+    const p = s.procs[i];
+    const program = programs[i];
+    if (how !== "ok") Object.assign(p, { ins: {}, del: [], user: null, locks: [], tx: false });
+    if (how === "ok") {
+      for (const id of p.proofs.filter((id) => kinds[row(id)].once)) {
+        if (s.spent.includes(id)) s.bad.push({ rule: "used-twice", what: id });
+        else s.spent.push(id);
+      }
+    }
+    if (program.ends.length && (how === "ok" || p.wrote)) {
+      const kept = p.proofs.filter((id) => program.keeps.includes(row(id)));
+      const own = (id) => id.endsWith(`#${i + 1}`);
+      const ended = p.before.filter((id) => program.ends.includes(row(id)) && !kept.includes(id) && !own(id));
+      for (const id of Object.keys(s.db)) if (own(id) || kept.includes(id)) s.db[id] = s.db[id].filter((b) => !ended.includes(b));
+      s.ended = [...new Set([...s.ended, ...ended.flatMap((id) => program.ends.map((kind) => `${id}>${kind}`))])].sort();
+      if (program.steps.some((step) => step.op === "disable-user" || step.op === "delete-user")) s.off = [...new Set([...s.off, ...program.ends])].sort();
+    }
+    Object.assign(p, { end: how, proofs: [], before: null, scan: null });
+  }
+
+  function check(s) {
+    for (const [id, basis] of Object.entries(s.db)) {
+      const cause = basis.find((b) => s.ended.includes(`${b}>${row(id)}`));
+      if (s.off.includes(row(id))) s.bad.push({ rule: "alive-after-disable", what: id });
+      else if (s.ended.includes(`${id}>${row(id)}`)) s.bad.push({ rule: "survives", what: id });
+      else if (cause) s.bad.push({ rule: "opened-late", what: id, cause });
+    }
+    const waits = s.procs.map((p, i) => (p.scan?.wait ? blockers(s, i, ...p.scan.wait) : []));
+    const reaches = (from, to, path = []) => waits[from].some((j) => j === to || (!path.includes(j) && reaches(j, to, [...path, j])));
+    if (waits.some((_, i) => reaches(i, i))) s.bad.push({ rule: "deadlock", what: "" });
+  }
+
+  /** The statement has its locks. Apply it, commit it when no transaction is open, go to the next. */
+  function apply(s, i, step, { insert, remove = [], user, proof } = {}) {
+    const p = s.procs[i];
+    const kv = step.kind && kinds[step.kind].kv;
+    const target = kv ? { ins: s.db, del: null } : p;
+    if (insert) {
+      const basis = [...p.proofs].sort();
+      target.ins[insert] = basis;
+      if (kv && !s.seen.includes(insert)) s.seen.push(insert);
+    }
+    for (const id of remove) kv ? delete s.db[id] : p.del.push(id);
+    if (proof && !p.proofs.includes(proof)) p.proofs.push(proof);
+    if (user) p.user = user;
+    const decisive = ["replace", "disable-user", "delete-user"].includes(step.op);
+    if (decisive) p.big = true;
+    p.scan = null;
+    if (step.op === "begin") p.tx = true;
+    else if (step.op === "commit" || !p.tx) {
+      p.wrote ||= Boolean(p.big);
+      publish(s, p);
+    }
+    p.pc++;
+    if (p.pc === programs[i].steps.length) finish(s, i, "ok");
+  }
+
+  function* next(s, i) {
+    const p = s.procs[i];
+    if (p.end) return;
+    const step = programs[i].steps[p.pc];
+    const fork = (change) => {
+      const copy = structuredClone(s);
+      copy.bad = [];
+      if (!copy.procs[i].before) copy.procs[i].before = [...copy.seen];
+      const note = change(copy, copy.procs[i]);
+      check(copy);
+      return [copy, note];
+    };
+    const refuse = (why) => fork((c) => (finish(c, i, "refused"), `${step.text}: ${why}, refused`));
+    // Dying matters only when something is already committed; otherwise it is a plain rollback.
+    if (crashes && p.wrote) yield fork((c) => (finish(c, i, "died"), "the server dies or the request fails here"));
+
+    const rows = visible(s, p);
+    const user = userSeen(s, p);
+    const proof = step.kind && p.proofs.find((id) => row(id) === step.kind);
+    const done = (extra) => (c) => (apply(c, i, step, extra), step.text);
+
+    switch (step.op) {
+      case "begin": case "commit": return yield fork(done());
+      case "check-user": return yield user === "on" ? fork(done()) : refuse("the account is off");
+      case "read": {
+        const found = ofKind(rows, step.kind);
+        if (!found.length) return yield refuse("not found");
+        for (const id of found) yield fork((c) => (apply(c, i, step, { proof: id }), found.length > 1 ? `${step.text} (${label(id)})` : step.text));
+        return;
+      }
+      case "check":
+        if (!proof) throw new MapError(`${programs[i].name}: "${step.text}" comes before any "read ${step.kind}"`);
+        if (!step.mode) return yield rows[proof] ? fork(done()) : refuse("no longer there");
+    }
+
+    // The rest take row locks: find the rows in a snapshot, then lock them one at a time.
+    const kv = step.kind && kinds[step.kind].kv;
+    let scan = p.scan;
+    if (!scan) {
+      if (step.op === "use" && !proof) {
+        const found = ofKind(rows, step.kind);
+        if (!found.length) return yield refuse("not found");
+        for (const id of found) yield* lockStep(id);
+        return;
+      }
+      scan = { todo: targets(proof), held: [], wait: null };
+    }
+    yield* locking(scan, proof);
+
+    function targets(own) {
+      switch (step.op) {
+        case "lock-user": case "disable-user": return [["user", step.mode ?? "NKU"]];
+        case "delete-user": return [["user", "U"]];
+        case "insert": return kv ? [] : [["user", "KS"]];
+        case "use": return kv ? [] : [[slot(own), "U"]];
+        case "check": return kv ? [] : [[slot(own), step.mode]];
+        case "replace": return [[slot(`${step.kind}#0`), "NKU"]];
+        case "delete": return kv ? [] : [...new Set(ofKind(rows, step.kind).filter((id) => !(step.other && p.proofs.includes(id))).map(slot))].map((t) => [t, "U"]);
+      }
+    }
+    function* lockStep(id) {
+      yield* locking({ todo: targets(id), held: [], wait: null, pick: id }, id);
+    }
+    function* locking(scan, own) {
+      const id = scan.pick ?? own;
+      if (!scan.todo.length) return yield finishStatement(scan, id, []);
+      for (const target of scan.wait ? [scan.wait] : scan.todo) {
+        const blocked = blockers(s, i, ...target).length > 0;
+        if (blocked) {
+          if (!scan.wait) yield fork((c, q) => (q.scan = { ...scan, wait: target }, `${step.text}: waits`));
+          continue;
+        }
+        const todo = scan.todo.filter((t) => t[0] !== target[0]);
+        const held = [...scan.held, target[0]];
+        if (!todo.length) yield finishStatement({ ...scan, held }, id, [target]);
+        else yield fork((c, q) => (lock(q, [target]), (q.scan = { ...scan, todo, held, wait: null }), null));
+      }
+    }
+    function finishStatement(scan, id, locks) {
+      const now = kv ? s.db : rows;
+      const mine = `${step.kind}#${i + 1}`;
+      const act = (extra) => fork((c, q) => (lock(q, locks), apply(c, i, step, { proof: scan.pick, ...extra }), step.text));
+      switch (step.op) {
+        case "lock-user": return user === "gone" ? refuse("no such user") : act();
+        case "disable-user": return user === "gone" ? refuse("no such user") : act({ user: "off" });
+        case "delete-user": return act({ user: "gone", remove: Object.keys(now).filter((r) => !kinds[row(r)].kv) });
+        case "insert": return user === "gone" && !kv ? refuse("no such user") : act({ insert: mine });
+        case "use": return now[id] ? act({ remove: [id] }) : refuse("already gone");
+        case "check": return now[id] ? act() : refuse("no longer there");
+        case "replace":
+          if (user === "gone") return refuse("no such user");
+          if (step.cas && !now[id]) return refuse("it changed meanwhile");
+          return act({ insert: mine, remove: ofKind(now, step.kind) });
+        case "delete":
+          // Rows that appeared after the statement began are not deleted.
+          return act({ remove: kv ? ofKind(now, step.kind).filter((r) => !(step.other && p.proofs.includes(r)))
+            : ofKind(now, step.kind).filter((r) => scan.held.includes(slot(r)) && !(step.other && p.proofs.includes(r))) });
+      }
+    }
+  }
+
+  const label = (id) => {
+    const n = Number(id.slice(id.indexOf("#") + 1));
+    return n ? `the ${row(id)} from ${title(n - 1)}` : `the ${row(id)} there at the start`;
+  };
+  const title = (i) => (names.filter((n) => n === names[i]).length > 1 ? `${names[i]} (${names.slice(0, i + 1).filter((n) => n === names[i]).length})` : names[i]);
+
+  const keyOf = (state) => JSON.stringify({ ...state, bad: null, seen: [...state.seen].sort() });
+  const seen = new Map([[keyOf(start), null]]);
+  let queue = [start];
+  const found = new Map();
+  const finished = new Set();
+  let cut = false;
+  while (queue.length && !cut) {
+    const following = [];
+    for (const state of queue) {
+      const from = keyOf(state);
+      state.procs.forEach((p, i) => p.end === "ok" && finished.add(i));
+      for (let i = 0; i < names.length; i++) {
+        for (const [after, note] of next(state, i)) {
+          const key = keyOf(after);
+          if (seen.has(key)) continue;
+          seen.set(key, { from, line: note && { request: title(i), step: note, at: programs[i].steps[state.procs[i].pc].at } });
+          following.push(after);
+          for (const { rule, what, cause } of after.bad) {
+            const id = `${rule} ${what && row(what)}`;
+            if (found.has(id)) continue;
+            const trace = [];
+            for (let k = key; seen.get(k); k = seen.get(k).from) if (seen.get(k).line) trace.unshift(seen.get(k).line);
+            const died = after.procs.some((q) => q.end !== "ok" && q.end && q.wrote);
+            found.set(id, { requests: names, rule, kind: what && row(what), text: explain(rule, what, cause), died, trace });
+          }
+        }
+      }
+      if (seen.size > MAX_STATES) { cut = true; break; }
+    }
+    queue = following;
+  }
+  function explain(rule, what, cause) {
+    if (rule === "survives") return `${label(what)} is still valid after a request that should have ended it`;
+    if (rule === "opened-late") return `${label(what)} is valid, but it rests on ${label(cause)}, which has since been ended`;
+    if (rule === "alive-after-disable") return `${label(what)} is valid although the account is off`;
+    if (rule === "used-twice") return `two requests both succeeded with ${label(what)}`;
+    return "the requests wait for each other; the database fails one of them";
+  }
+  return { problems: [...found.values()], states: seen.size, cut, neverOk: names.filter((_, i) => !finished.has(i)) };
+}
+
+export function checkMap(map, { requests = 2 } = {}) {
+  const parsed = parseMap(map);
+  const names = Object.keys(parsed.requests);
+  const problems = [];
+  const cut = [];
+  let states = 0;
+  const known = (names, p) => problems.some((q) => q.rule === p.rule && q.kind === p.kind && q.requests.every((n) => names.includes(n)) && q.requests.length < names.length);
+  const combos = (n, from = 0) => (n === 0 ? [[]] : names.slice(from).flatMap((name, k) => combos(n - 1, from + k).map((rest) => [name, ...rest])));
+  for (let n = 1; n <= requests; n++) {
+    for (const combo of combos(n)) {
+      const result = explore(parsed, combo);
+      states += result.states;
+      if (result.cut) cut.push(combo);
+      // A request that cannot succeed by itself was copied wrong, and would hide every race it takes part in.
+      if (n === 1 && result.neverOk.length) throw new MapError(`${combo[0]}: never succeeds, even alone; check its steps against the code`);
+      problems.push(...result.problems.filter((p) => !known(combo, p)));
+    }
+  }
+  return { problems, states, cut };
+}
+
+function print({ problems, states, cut }) {
+  problems.forEach((p, i) => {
+    const where = p.requests.length === 1 ? `${p.requests[0]}, on its own` : p.requests.join(" + ");
+    console.log(`\n${i + 1}. ${where}${p.died ? ", when the server dies halfway" : ""}\n   ${p.text[0].toUpperCase()}${p.text.slice(1)}.`);
+    const wide = Math.max(...p.trace.map((t) => t.request.length));
+    for (const t of p.trace) console.log(`     ${t.request.padEnd(wide)}  ${t.step}${t.at ? `   ${t.at}` : ""}`);
+  });
+  console.log(`\n${problems.length ? `${problems.length} candidate problem(s)` : "Nothing found"} in ${states} states.`);
+  if (problems.some((p) => p.requests.length === 1)) console.log("Start with the requests that go wrong on their own: correct them in a copy of the map, run it again, and see what is left.");
+  if (problems.length) console.log("These are about the map. Reproduce each one against the running code before you report it.");
+  for (const combo of cut) console.log(`Cut short, not fully checked: ${combo.join(" + ")}`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  const args = process.argv.slice(2);
+  const file = args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--requests");
+  const requests = args.includes("--requests") ? Number(args[args.indexOf("--requests") + 1]) : 2;
+  try {
+    if (!file || !(requests >= 1 && requests <= 4)) throw new MapError("usage: check-flows.mjs <map.json> [--requests 2] [--json]");
+    const result = checkMap(JSON.parse(fs.readFileSync(file, "utf8")), { requests });
+    if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
+    else print(result);
+    process.exitCode = result.cut.length ? 2 : result.problems.length ? 1 : 0;
+  } catch (error) {
+    if (!(error instanceof MapError || error instanceof SyntaxError || error.code === "ENOENT")) throw error;
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

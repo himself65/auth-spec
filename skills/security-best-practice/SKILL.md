@@ -81,6 +81,10 @@ Many rows only bite under a condition — "if the account can hold a passkey", "
 
 After the audit, apply fixes directly to the code — unless the user asked for a review only, in which case list the fixes and change nothing. For each fix, explain what was wrong and why the fix is necessary. Link to the relevant rule file for reference.
 
+### Requests that overlap
+
+A checklist looks at one request at a time. Whether access can outlive a reset or a ban, or a link can work twice, depends on which statements of two requests interleave. The `find-auth-races` skill tests that and reproduces what it finds. Name it as the next step when the app has a reset, a ban or one-time links; do not guess at races here.
+
 ## Step 4: Generate Report
 
 After applying fixes, produce a summary table:
