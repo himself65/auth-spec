@@ -12,7 +12,7 @@ The implementation should accept a captcha configuration:
 - `provider`: "recaptcha" | "hcaptcha" | "turnstile"
 - `secretKey`: server-side verification key
 - `siteKey`: client-side key (returned in config endpoint)
-- `endpoints`: which endpoints require captcha, as full paths or `*` wildcard patterns (default: `/sign-up`, `/sign-in`, `/magic-link/send`, `/email-otp/send`, `/phone/send` — exact matching does not catch the credential-send endpoints by prefix, and they are the SMS-pumping and email-bombing targets)
+- `endpoints`: which endpoints require captcha, as full paths or `*` wildcard patterns (default: `/sign-up`, `/sign-in`, `/verify-email/send`, `/password-reset/request`, `/magic-link/send`, `/email-otp/send`, `/phone/send` — exact matching does not catch the credential-send endpoints by prefix, and they are the SMS-pumping and email-bombing targets)
 
 ## Endpoints
 
@@ -32,7 +32,7 @@ Verification:
    - reCAPTCHA: `POST https://www.google.com/recaptcha/api/siteverify`
    - hCaptcha: `POST https://hcaptcha.com/siteverify`
    - Turnstile: `POST https://challenges.cloudflare.com/turnstile/v0/siteverify`
-3. Send `{ secret, response: captchaToken }` (plus `remoteip` optionally)
+3. Send `{ secret, response: captchaToken }` (plus `remoteip` optionally: the client IP from the one configured trusted header or the socket, never the leftmost `X-Forwarded-For`)
 4. If verification fails: return 400 `{ error: "captcha_failed" }`
 5. If verification passes: proceed with the endpoint logic
 
@@ -57,6 +57,6 @@ Verification:
 - **Timeout on provider API**: set a 5-second timeout on verification calls; default to fail-closed (reject the request) if the provider is unreachable
 - **Make captcha configurable per-endpoint**: not all endpoints need captcha — sign-up and sign-in are high-value targets; session refresh is not
 - **Turnstile as a drop-in replacement**: Cloudflare provides migration guides from reCAPTCHA and hCaptcha with minimal code changes
-- **Score thresholds** (reCAPTCHA v3): tune the score threshold per action — 0.5 is a reasonable default; lower thresholds for sensitive actions like sign-up
+- **Score thresholds** (reCAPTCHA v3): tune the score threshold per action — 0.5 is a reasonable default; raise it for sensitive actions like sign-up (1.0 is most likely human, so a higher threshold is stricter)
 
 Sources: [Cloudflare Turnstile Docs](https://developers.cloudflare.com/turnstile/), [reCAPTCHA v3 Docs](https://developers.google.com/recaptcha/docs/v3), [hCaptcha Developer Guide](https://docs.hcaptcha.com/)

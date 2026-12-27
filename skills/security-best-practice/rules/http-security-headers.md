@@ -15,7 +15,7 @@ Security headers are a defense-in-depth layer. They don't prevent auth bugs dire
 | Check | Requirement |
 |-------|------------|
 | `Strict-Transport-Security` | `max-age=31536000; includeSubDomains; preload` once you've verified full HTTPS coverage (preload is hard to reverse). |
-| `Content-Security-Policy` | At minimum: `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'`. Prefer **nonce-** or **hash-** based `script-src` over `'unsafe-inline'`. Use `'strict-dynamic'` for modern apps. |
+| `Content-Security-Policy` | At minimum: `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'`. Prefer **nonce-** or **hash-** based `script-src` over `'unsafe-inline'`. Use `'strict-dynamic'` for modern apps. One exception: an OAuth consent page that posts a form and is then redirected to the client's `redirect_uri` must omit `form-action`, because browsers apply it to the redirect as well. |
 | `X-Content-Type-Options` | `nosniff` — prevents MIME sniffing. |
 | `X-Frame-Options` / `frame-ancestors` | `X-Frame-Options: DENY` for legacy + `frame-ancestors 'none'` in CSP for modern browsers. Use `SAMEORIGIN` only if the app genuinely iframes itself. |
 | `Referrer-Policy` | `strict-origin-when-cross-origin` (general) or `no-referrer` (auth pages, reset links) — prevents leaking URLs with tokens. **`no-referrer` also nulls the `Origin` of any HTML form the page navigates with**: per Fetch, a non-CORS non-`GET` request's Origin serializes to `null` under this policy. So a CSRF gate on that form's target that compares `Origin` against an allow-list will 403 your own consent and reset submissions, and `new URL('null')` throws on top of it. Either pair this with the `Sec-Fetch-Site: same-origin` accept in `csrf-protection.md`, or use `same-origin` policy on those pages — it still sends **no** Referer cross-origin (including across the redirect that follows the POST), while leaving the same-origin `Origin` intact. `fetch()` callers never see this; only plain form navigations do. |
@@ -24,7 +24,7 @@ Security headers are a defense-in-depth layer. They don't prevent auth bugs dire
 | `Cross-Origin-Embedder-Policy` | `require-corp` or `credentialless` — pairs with COOP for full origin isolation. Can break legacy embeds — verify before rolling out. |
 | `Cross-Origin-Resource-Policy` | `same-origin` on auth responses — prevents other origins from embedding them via `<img>`/`<script>` for side-channel leaks. |
 | `Cache-Control` on auth responses | `no-store` on sign-in, sign-up, token, reset, session, and user-profile responses, plus anything else whose body carries a credential (an API key at creation, backup codes, a newly registered client's secret) — and on those endpoints' **error** responses too; RFC 6749 §5.1 makes it a MUST for the token endpoint either way. Prevents caching tokens or PII in browser/proxy caches. `GET` is the sharp edge: a browser will disk-cache `GET /session` and keep serving "signed in" long after the server-side session died. Set the header where the endpoint is declared rather than by hand at each `return`, and assert it in a test — dispatch and serialization layers are exactly where response headers and status codes get dropped unnoticed. |
-| `Clear-Site-Data` on logout | `Clear-Site-Data: "cookies", "storage", "cache"` on the logout response — reliably wipes client state. Omit `"executionContexts"` unless you want to force reload. |
+| `Clear-Site-Data` on logout | `Clear-Site-Data: "cache", "storage"` on the **successful** logout response, beside expiring the session cookie by name — reliably wipes client state. Add `"cookies"` only if no cookie should outlive the session: it wipes the whole registrable domain, a trusted-device cookie and sibling subdomains included. Never on a 5xx: when the store could not delete the session, wiping the cookie destroys the only copy a retry could revoke while the session stays live (see `session-security.md`), so do not set it before the delete or in blanket middleware. Omit `"executionContexts"` unless you want to force reload. |
 | `Trusted Types` (optional, high security) | `Content-Security-Policy: require-trusted-types-for 'script'; trusted-types default` — eliminates DOM XSS sinks. Requires app code changes. |
 | Verbose server headers | Strip `Server`, `X-Powered-By`, framework-version headers — they help attackers fingerprint your stack. |
 | HTTPS redirect | Plain HTTP must 301 → HTTPS at the edge. Don't rely on HSTS alone for the first visit. |
@@ -66,8 +66,8 @@ function securityHeaders(req, res, next) {
 res.setHeader('Cache-Control', 'no-store');
 res.setHeader('Pragma', 'no-cache'); // RFC 6749 §5.1 / RFC 7591 §3.2.1 pair this with no-store
 
-// On logout:
-res.setHeader('Clear-Site-Data', '"cookies", "storage", "cache"');
+// On logout, only once the store confirmed the session is gone:
+res.setHeader('Clear-Site-Data', '"cache", "storage"'); // plus Set-Cookie … Max-Age=0
 ```
 
 ### Notes

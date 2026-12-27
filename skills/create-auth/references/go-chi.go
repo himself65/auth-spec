@@ -11,17 +11,25 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 )
 
 // --- models ---
+//
+// Every time.Time below is a timestamptz column. In a zone-less TIMESTAMP the driver
+// stores local wall time, and every expiry is off by the server's UTC offset.
 
 type User struct {
 	ID            string    `json:"id"`
@@ -33,14 +41,18 @@ type User struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// AuthenticatedAt is when the user last proved who they are, and the only column a
+// freshness check ("sudo mode") may read. Rotating a session copies it unchanged; if
+// freshness came from CreatedAt, any rotation would make a stolen old session fresh.
 type Session struct {
-	ID        string    `json:"id"`
-	UserID    string    `json:"user_id"`
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at"`
-	IPAddress *string   `json:"ip_address,omitempty"`
-	UserAgent *string   `json:"user_agent,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	UserID          string    `json:"user_id"`
+	Token           string    `json:"token"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	IPAddress       *string   `json:"ip_address,omitempty"`
+	UserAgent       *string   `json:"user_agent,omitempty"`
+	AuthenticatedAt time.Time `json:"authenticated_at"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // Account rows are unique on (provider_id, account_id).
@@ -117,12 +129,37 @@ type SessionResponse struct {
 
 // --- handler ---
 
-type AuthHandler struct {
-	db *sql.DB
+// Config is filled in by main, once, at boot.
+type Config struct {
+	// BaseURL is the public origin emailed links are built on (APP_BASE_URL). Never
+	// derive it from the request's Host, which the caller controls.
+	BaseURL string
+	// ClientIPHeader names the one header your proxy overwrites on every request
+	// (CLIENT_IP_HEADER, e.g. "X-Real-IP"). Empty means no proxy: use the socket.
+	ClientIPHeader string
+	// SendMail hands one message to the project's mail transport. Accounts cannot be
+	// confirmed, and so cannot sign in, until it is set.
+	SendMail func(ctx context.Context, to, subject, text string) error
 }
 
-func NewAuthHandler(db *sql.DB) *AuthHandler {
-	return &AuthHandler{db: db}
+type AuthHandler struct {
+	db        *sql.DB
+	cfg       Config
+	dummyHash []byte
+}
+
+func NewAuthHandler(db *sql.DB, cfg Config) (*AuthHandler, error) {
+	// Sign-in verifies against this when there is no stored hash. It is generated here
+	// rather than pasted in as a constant, so it always parses and always has the cost
+	// of the real ones.
+	dummyHash, err := bcrypt.GenerateFromPassword([]byte(generateToken()), bcryptCost)
+	if err != nil {
+		return nil, fmt.Errorf("dummy password hash: %w", err)
+	}
+	if cfg.SendMail == nil {
+		slog.Warn("auth: no mail transport configured; confirmation and reset links are not delivered, so new accounts cannot sign in")
+	}
+	return &AuthHandler{db: db, cfg: cfg, dummyHash: dummyHash}, nil
 }
 
 func (h *AuthHandler) Routes() chi.Router {
@@ -203,6 +240,38 @@ func isLabelByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
 }
 
+// isValidPassword: bcrypt reads 72 bytes and Go's GenerateFromPassword refuses more, so the
+// upper bound is a 400 here instead of a 500 from the hash. The lower one counts characters.
+func isValidPassword(password string) bool {
+	return utf8.RuneCountInString(password) >= 8 && len(password) <= 72
+}
+
+// usersEmailKey is the name PostgreSQL gives a UNIQUE constraint on users.email. If the
+// migration names it differently, change it here, or duplicates turn into 500s.
+const usersEmailKey = "users_email_key"
+
+// isDuplicateEmail reads the driver's SQLSTATE and constraint name, never the message.
+// Only the email constraint earns the duplicate-email reply; an outage or any other
+// violation must not be reported to the user as a sign-up that worked.
+func isDuplicateEmail(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == usersEmailKey
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// serverError logs the cause and answers a generic 500. A pgx server error prints its
+// message and SQLSTATE; a wrapper that prints the SQL with its bound parameters would put
+// tokens and addresses in the log, so strip those if you add one.
+func serverError(w http.ResponseWriter, op string, err error) {
+	slog.Error("auth: "+op, "err", err)
+	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
 // execer is satisfied by both *sql.DB and *sql.Tx, so a token can be issued on
 // its own connection or inside sign-up's transaction.
 type execer interface {
@@ -230,24 +299,63 @@ func issueVerificationToken(ctx context.Context, db execer, userID, purpose, ema
 	return raw, nil
 }
 
-// sendVerificationEmail mails the link carrying the raw token. This reference
-// ships no mail transport — wire a real one in here, since the raw token is
-// stored nowhere and this is the only path by which it can reach the user.
-// Delivery is deliberately fire-and-forget: the send endpoints answer the same
-// way whether or not the address has an account, so a transport failure must
-// not change the response.
-func sendVerificationEmail(email, purpose, rawToken string) {
+// tokenLink builds the emailed link, the only place a raw token ever goes. Never log it.
+func (h *AuthHandler) tokenLink(path, rawToken string) string {
+	return strings.TrimRight(h.cfg.BaseURL, "/") + path + "?token=" + url.QueryEscape(rawToken)
 }
 
-// clientIP returns the request's remote IP with the port stripped.
-// When deployed behind a trusted proxy, use the X-Forwarded-For header instead.
-func clientIP(r *http.Request) string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+func (h *AuthHandler) sendMail(ctx context.Context, to, subject, text string) error {
+	if h.cfg.SendMail == nil {
+		return errors.New("no mail transport configured")
 	}
-	return ip
+	return h.cfg.SendMail(ctx, to, subject, text)
 }
+
+func (h *AuthHandler) sendVerifyEmailLink(ctx context.Context, email, rawToken string) error {
+	// The link activates the password chosen at sign-up, whoever chose it, so say so.
+	return h.sendMail(ctx, email, "Confirm your email address",
+		"Someone created an account with this address and a password. If that was you, confirm it:\n"+
+			h.tokenLink("/verify-email", rawToken)+"\nIf it was not you, do not open the link.")
+}
+
+// inBackground runs work that only happens for some addresses. Doing it before the
+// response would reveal which ones: by latency while the mail provider is slow, by
+// status code while it is down. So the response never waits for it and never learns how
+// it went; failures are logged. It gets its own context because the request's is
+// cancelled when the handler returns. A goroutine dies with the process: use a durable
+// queue if a mail lost during a deploy matters.
+func inBackground(task string, run func(ctx context.Context) error) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		defer func() {
+			if p := recover(); p != nil {
+				slog.Error("auth: background task panicked", "task", task, "panic", p)
+			}
+		}()
+		if err := run(ctx); err != nil {
+			slog.Error("auth: background task failed", "task", task, "err", err)
+		}
+	}()
+}
+
+// clientIP returns the address to record on a session, or nil when it is unknown. Behind
+// a proxy that is the single header the proxy overwrites, never the first entry of
+// X-Forwarded-For: a proxy that appends leaves that entry exactly as the client sent it.
+func (h *AuthHandler) clientIP(r *http.Request) *string {
+	raw := r.RemoteAddr
+	if h.cfg.ClientIPHeader != "" {
+		raw = strings.TrimSpace(r.Header.Get(h.cfg.ClientIPHeader))
+	} else if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	if net.ParseIP(raw) == nil {
+		return nil
+	}
+	return &raw
+}
+
+const bcryptCost = 12
 
 const sessionDuration = 7 * 24 * time.Hour
 
@@ -256,137 +364,220 @@ const (
 	passwordResetTokenDuration = 30 * time.Minute
 )
 
+// createSession inserts the row. Only completeSignIn may call it.
+func (h *AuthHandler) createSession(r *http.Request, tx *sql.Tx, userID string) (string, error) {
+	token := generateToken()
+	now := time.Now()
+	_, err := tx.ExecContext(r.Context(),
+		"INSERT INTO sessions (id, user_id, token, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+		uuid.New().String(), userID, token, now.Add(sessionDuration), h.clientIP(r), r.UserAgent(), now,
+	)
+	return token, err
+}
+
+const methodPassword = "password"
+
+// errSignInRefused: the user is gone, or the credential changed while it was being
+// verified. Answer it like a wrong password.
+var errSignInRefused = errors.New("sign-in refused")
+
+// completeSignIn is the only way a session comes to exist: every sign-in method proves
+// who the user is, then calls this. A check written into one handler instead is skipped
+// by the next method somebody adds. verifiedHash is the stored hash the password was just
+// checked against; other methods pass "".
+func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHash string) (User, string, error) {
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		return User{}, "", err
+	}
+	defer tx.Rollback()
+
+	// FOR SHARE: a ban or deletion that commits first is seen here, and one that comes
+	// later waits for this transaction and then finds the new session to delete.
+	var user User
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT id, email, name, image, email_verified, created_at, updated_at
+		 FROM users WHERE id = $1 FOR SHARE`, userID,
+	).Scan(&user.ID, &user.Email, &user.Name, &user.Image, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, "", errSignInRefused
+	}
+	if err != nil {
+		return User{}, "", err
+	}
+	// This core build has no ban flag; refuse a banned user here (and in GetSession).
+
+	if method == methodPassword {
+		// The hash was read before a slow verification, and a password reset may have
+		// committed since; its DELETE FROM sessions cannot remove a session that does not
+		// exist yet. So require the same hash again, under a lock. The reset writes this
+		// row before it deletes sessions: either its write is visible here, or it waits
+		// for us and then deletes the session we are about to insert.
+		var unchanged bool
+		err := tx.QueryRowContext(r.Context(),
+			`SELECT password_hash = $2 FROM accounts
+			 WHERE user_id = $1 AND provider_id = 'credential' AND password_hash IS NOT NULL
+			 FOR SHARE`, userID, verifiedHash,
+		).Scan(&unchanged)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !unchanged) {
+			return User{}, "", errSignInRefused
+		}
+		if err != nil {
+			return User{}, "", err
+		}
+	}
+	// Nor does it have 2FA; if the user has it on and method does not already satisfy it,
+	// return a challenge here and insert no session.
+
+	token, err := h.createSession(r, tx, user.ID)
+	if err != nil {
+		return User{}, "", err
+	}
+	// The token leaves this function only once its row is stored.
+	if err := tx.Commit(); err != nil {
+		return User{}, "", err
+	}
+	return user, token, nil
+}
+
+// SignUp answers a new and an already registered address with the same bytes. It creates
+// no session: a token returned for a taken address would have to be fake, and one
+// GET /session tells a fake token from a real one. The user signs in after confirming.
+// Rate limit it: both branches send mail.
 func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 	var req SignUpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
 	// Canonicalize email before validation and storage
 	req.Email = normalizeEmail(req.Email)
 
-	if !isValidEmail(req.Email) || len(req.Password) < 8 {
-		http.Error(w, `{"error":"invalid email or password (min 8 chars)"}`, http.StatusBadRequest)
+	if !isValidEmail(req.Email) || !isValidPassword(req.Password) {
+		writeError(w, http.StatusBadRequest, "invalid email or password (8 characters to 72 bytes)")
 		return
 	}
 
 	// Always hash password to prevent timing-based email enumeration
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		serverError(w, "sign-up: hash password", err)
 		return
 	}
 
-	userID := uuid.New().String()
-	token := generateToken()
-	now := time.Now()
-
-	tx, err := h.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+	verifyToken, err := h.createUser(r.Context(), req, string(hash))
+	switch {
+	case err == nil:
+		inBackground("sign-up confirmation mail", func(ctx context.Context) error {
+			return h.sendVerifyEmailLink(ctx, req.Email, verifyToken)
+		})
+	case isDuplicateEmail(err):
+		// Tell the mailbox, not the caller, or an owner who forgot about the account
+		// waits for a link that never comes. Point to the reset, never to a new
+		// confirmation link: on a row nobody confirmed, a stranger may have chosen the
+		// password, and only the reset replaces it.
+		inBackground("sign-up duplicate notice", func(ctx context.Context) error {
+			return h.sendMail(ctx, req.Email, "You already have an account",
+				"Someone tried to sign up with this address, but it already has an account. "+
+					"If it was you, sign in, or reset your password if that does not work. "+
+					"Otherwise ignore this mail.")
+		})
+	default:
+		serverError(w, "sign-up: create user", err)
 		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status":"check_email"}`))
+}
+
+// createUser stores the user, its credential and its confirmation token in one
+// transaction and returns the raw token. A user row that committed without its credential
+// would hold the address: every retry is answered as a duplicate and nobody can sign in.
+func (h *AuthHandler) createUser(ctx context.Context, req SignUpRequest, passwordHash string) (string, error) {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(r.Context(),
+	userID := uuid.New().String()
+	now := time.Now()
+	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO users (id, email, name, email_verified, created_at, updated_at) VALUES ($1, $2, $3, false, $4, $4)",
 		userID, req.Email, req.Name, now,
-	)
-	if err != nil {
-		// Unique constraint violation (duplicate email) — return fake success
-		// to prevent email enumeration. The dummy token won't resolve to a session.
-		if strings.Contains(err.Error(), "unique") || strings.Contains(err.Error(), "duplicate") {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(AuthResponse{
-				User:  User{ID: uuid.New().String(), Email: req.Email, Name: req.Name, CreatedAt: now, UpdatedAt: now},
-				Token: generateToken(),
-			})
-			return
-		}
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+	); err != nil {
+		return "", err
 	}
 
-	hashStr := string(hash)
 	// For the credential provider, account_id is the new user's id ($2)
-	_, err = tx.ExecContext(r.Context(),
+	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO accounts (id, user_id, provider_id, account_id, password_hash, created_at, updated_at) VALUES ($1, $2, 'credential', $2, $3, $4, $4)",
-		uuid.New().String(), userID, hashStr, now,
-	)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
-	}
-
-	_, err = tx.ExecContext(r.Context(),
-		"INSERT INTO sessions (id, user_id, token, expires_at, ip_address, user_agent, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-		uuid.New().String(), userID, token, now.Add(sessionDuration), clientIP(r), r.UserAgent(), now,
-	)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+		uuid.New().String(), userID, passwordHash, now,
+	); err != nil {
+		return "", err
 	}
 
 	// Nothing else in a password-only build ever sets email_verified, and a row
 	// that proves no identifier is reaped — so sign-up issues the link itself.
-	verifyToken, err := issueVerificationToken(r.Context(), tx, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
+	verifyToken, err := issueVerificationToken(ctx, tx, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+		return "", err
 	}
-
-	if err := tx.Commit(); err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
-	}
-
-	sendVerificationEmail(req.Email, purposeVerifyEmail, verifyToken)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(AuthResponse{
-		User:  User{ID: userID, Email: req.Email, Name: req.Name, CreatedAt: now, UpdatedAt: now},
-		Token: token,
-	})
+	return verifyToken, tx.Commit()
 }
 
 func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
+	// Decoding into string fields rejects a non-string password here, before the lookup,
+	// so a malformed body fails the same way for known and unknown addresses.
 	var req SignInRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
 	// Canonicalize email before lookup
 	req.Email = normalizeEmail(req.Email)
 
-	var user User
-	var passwordHash sql.NullString
+	var userID string
+	var emailVerified bool
+	var storedHash sql.NullString
 	err := h.db.QueryRowContext(r.Context(),
-		`SELECT u.id, u.email, u.name, u.image, u.email_verified, u.created_at, u.updated_at, a.password_hash
+		`SELECT u.id, u.email_verified, a.password_hash
 		 FROM users u JOIN accounts a ON a.user_id = u.id
 		 WHERE u.email = $1 AND a.provider_id = 'credential'`, req.Email,
-	).Scan(&user.ID, &user.Email, &user.Name, &user.Image, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt, &passwordHash)
-	if err != nil {
-		http.Error(w, `{"error":"invalid credentials"}`, http.StatusUnauthorized)
+	).Scan(&userID, &emailVerified, &storedHash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		serverError(w, "sign-in: look up credential", err)
 		return
 	}
 
-	if !passwordHash.Valid || bcrypt.CompareHashAndPassword([]byte(passwordHash.String), []byte(req.Password)) != nil {
-		http.Error(w, `{"error":"invalid credentials"}`, http.StatusUnauthorized)
+	// Exactly one verification on every path. Returning early for an unknown address
+	// answers in 2 ms instead of 250 and lists the registered ones.
+	hash := h.dummyHash
+	if storedHash.Valid {
+		hash = []byte(storedHash.String)
+	}
+	// Unlike the hash function, the comparison accepts more than 72 bytes and ignores the
+	// rest, so anything longer would match on its prefix; no stored password is longer.
+	passwordMatches := bcrypt.CompareHashAndPassword(hash, []byte(req.Password)) == nil && len(req.Password) <= 72
+
+	// An unconfirmed address gets the same 401 as a wrong password: "confirm your email
+	// first" would answer the question sign-up refuses to. The sign-in page shows its
+	// "resend confirmation" link to everyone instead.
+	if !storedHash.Valid || !passwordMatches || !emailVerified {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 
-	token := generateToken()
-	now := time.Now()
-	_, err = h.db.ExecContext(r.Context(),
-		"INSERT INTO sessions (id, user_id, token, expires_at, ip_address, user_agent, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-		uuid.New().String(), user.ID, token, now.Add(sessionDuration), clientIP(r), r.UserAgent(), now,
-	)
+	user, token, err := h.completeSignIn(r, userID, methodPassword, storedHash.String)
+	if errors.Is(err, errSignInRefused) {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		serverError(w, "sign-in: complete", err)
 		return
 	}
 
@@ -401,7 +592,7 @@ func (h *AuthHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if token == "" {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -412,8 +603,13 @@ func (h *AuthHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 		 FROM sessions s JOIN users u ON u.id = s.user_id
 		 WHERE s.token = $1`, token,
 	).Scan(&user.ID, &user.Email, &user.Name, &user.Image, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt, &expiresAt)
+	// A store error is not "signed out": a client told 401 throws away a live token.
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		serverError(w, "session: look up", err)
+		return
+	}
 	if err != nil || expiresAt.Before(time.Now()) {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -424,7 +620,12 @@ func (h *AuthHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 func (h *AuthHandler) SignOut(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if token != "" {
-		h.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token = $1", token)
+		// Zero rows is success: the session is already gone. An error is not, because the
+		// session is still live; say so and let the client keep its token and retry.
+		if _, err := h.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token = $1", token); err != nil {
+			serverError(w, "sign-out: delete session", err)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))
@@ -436,26 +637,32 @@ func (h *AuthHandler) SignOut(w http.ResponseWriter, r *http.Request) {
 func (h *AuthHandler) SendVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	var req VerifyEmailSendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
 	// Canonicalize email before lookup
 	req.Email = normalizeEmail(req.Email)
 
-	// Every branch below ends in the same 200: a response that varied with the
-	// lookup would turn this endpoint into an account-existence oracle. A failure
-	// to issue or send is swallowed for the same reason.
-	var userID string
-	var emailVerified bool
-	err := h.db.QueryRowContext(r.Context(),
-		"SELECT id, email_verified FROM users WHERE email = $1", req.Email,
-	).Scan(&userID, &emailVerified)
-	if err == nil && !emailVerified {
-		if raw, err := issueVerificationToken(r.Context(), h.db, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration); err == nil {
-			sendVerificationEmail(req.Email, purposeVerifyEmail, raw)
+	// Always the same 200, sent without waiting for the lookup: a response that varied
+	// with it, in content, status or time, would tell which addresses have an account.
+	inBackground("verify-email link", func(ctx context.Context) error {
+		var userID string
+		err := h.db.QueryRowContext(ctx,
+			"SELECT id FROM users WHERE email = $1 AND email_verified = false", req.Email,
+		).Scan(&userID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-	}
+		if err != nil {
+			return err
+		}
+		raw, err := issueVerificationToken(ctx, h.db, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
+		if err != nil {
+			return err
+		}
+		return h.sendVerifyEmailLink(ctx, req.Email, raw)
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))
@@ -464,49 +671,71 @@ func (h *AuthHandler) SendVerifyEmail(w http.ResponseWriter, r *http.Request) {
 func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	var req VerifyEmailConfirmRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
 	if req.Token == "" {
-		http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid or expired token")
 		return
 	}
+
+	// One transaction: if the second write failed on its own, or the client hung up between
+	// the two, the link would be spent with the address still unconfirmed.
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		serverError(w, "verify-email: begin", err)
+		return
+	}
+	defer tx.Rollback()
 
 	// Consume atomically: one conditional write gated on consumed_at IS NULL,
 	// never find-then-update. RETURNING hands back the row only to the request
 	// that won the write. purpose is matched here so a password-reset link can
 	// never be redeemed as an email confirmation.
 	var userID, email string
-	err := h.db.QueryRowContext(r.Context(),
+	err = tx.QueryRowContext(r.Context(),
 		`UPDATE verification_tokens SET consumed_at = now()
 		 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
 		 RETURNING user_id, email`,
 		hashToken(req.Token), purposeVerifyEmail,
 	).Scan(&userID, &email)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusBadRequest, "invalid or expired token")
+		return
+	}
 	if err != nil {
-		http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
+		serverError(w, "verify-email: consume token", err)
 		return
 	}
 
 	// This write records a proof and authorizes nothing, so it names the address
 	// the token was issued for and keeps email_verified itself out of the guard.
 	// Zero rows means the address changed after the link was mailed: the proof is
-	// about an address this row no longer holds, so discard it.
+	// about an address this row no longer holds, so discard it. The commit still
+	// happens, because a spent link is never revived.
 	//
 	// No credential strip here, unlike a magic link: this link was issued by the
 	// very sign-up that set the password, so it confirms that password rather
 	// than adopting a stranger's.
-	res, err := h.db.ExecContext(r.Context(),
-		"UPDATE users SET email_verified = true WHERE id = $1 AND email = $2",
+	res, err := tx.ExecContext(r.Context(),
+		"UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2",
 		userID, email,
 	)
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		serverError(w, "verify-email: mark verified", err)
 		return
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
+	n, err := res.RowsAffected()
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		serverError(w, "verify-email: commit", err)
+		return
+	}
+	if n != 1 {
+		writeError(w, http.StatusBadRequest, "invalid or expired token")
 		return
 	}
 
@@ -519,22 +748,31 @@ func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request)
 func (h *AuthHandler) RequestPasswordReset(w http.ResponseWriter, r *http.Request) {
 	var req PasswordResetRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
 	// Canonicalize email before lookup
 	req.Email = normalizeEmail(req.Email)
 
-	var userID string
-	err := h.db.QueryRowContext(r.Context(),
-		"SELECT id FROM users WHERE email = $1", req.Email,
-	).Scan(&userID)
-	if err == nil {
-		if raw, err := issueVerificationToken(r.Context(), h.db, userID, purposePasswordReset, req.Email, passwordResetTokenDuration); err == nil {
-			sendVerificationEmail(req.Email, purposePasswordReset, raw)
+	inBackground("password-reset link", func(ctx context.Context) error {
+		var userID string
+		err := h.db.QueryRowContext(ctx,
+			"SELECT id FROM users WHERE email = $1", req.Email,
+		).Scan(&userID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-	}
+		if err != nil {
+			return err
+		}
+		raw, err := issueVerificationToken(ctx, h.db, userID, purposePasswordReset, req.Email, passwordResetTokenDuration)
+		if err != nil {
+			return err
+		}
+		return h.sendMail(ctx, req.Email, "Reset your password",
+			"Choose a new password:\n"+h.tokenLink("/reset-password", raw))
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"success":true}`))
@@ -543,47 +781,92 @@ func (h *AuthHandler) RequestPasswordReset(w http.ResponseWriter, r *http.Reques
 func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	var req PasswordResetConfirmRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	// Validate and hash the new password before the token is touched — a rejected
-	// password must not burn the link. Only failures after the consume are
-	// unrecoverable.
-	if req.Token == "" || len(req.Password) < 8 {
-		http.Error(w, `{"error":"invalid token or password (min 8 chars)"}`, http.StatusBadRequest)
+	// Everything that can reject the new password happens before the token is consumed —
+	// a rejected password must not burn the link.
+	if req.Token == "" || !isValidPassword(req.Password) {
+		writeError(w, http.StatusBadRequest, "invalid token or password (8 characters to 72 bytes)")
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
+	// Look without consuming, so that a junk token does not cost a bcrypt run. Answering
+	// early is safe for a 256-bit random token; a short code would have to spend an
+	// attempt first. The consume below still decides who wins.
+	var usable bool
+	err := h.db.QueryRowContext(r.Context(),
+		`SELECT EXISTS (SELECT 1 FROM verification_tokens
+		 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now())`,
+		hashToken(req.Token), purposePasswordReset,
+	).Scan(&usable)
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		serverError(w, "password-reset: look up token", err)
+		return
+	}
+	if !usable {
+		writeError(w, http.StatusBadRequest, "invalid or expired token")
 		return
 	}
 
-	tx, err := h.db.BeginTx(r.Context(), nil)
+	// A breach check, if the project has one, goes here.
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
 	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		serverError(w, "password-reset: hash password", err)
 		return
+	}
+
+	email, err := h.resetPassword(r.Context(), hashToken(req.Token), string(hash))
+	if errors.Is(err, errProofRefused) {
+		writeError(w, http.StatusBadRequest, "invalid or expired token")
+		return
+	}
+	if err != nil {
+		serverError(w, "password-reset: write", err)
+		return
+	}
+
+	inBackground("password-reset notice", func(ctx context.Context) error {
+		return h.sendMail(ctx, email, "Your password was reset",
+			"The password of your account was just reset and every device was signed out. "+
+				"If this was not you, reset it again now.")
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"success":true}`))
+}
+
+// errProofRefused: the token is unknown, spent or expired, or it proves an address the
+// row no longer holds.
+var errProofRefused = errors.New("reset token refused")
+
+// resetPassword consumes the token, replaces the credential and ends every session in one
+// transaction, and returns the address it was proven for. An error rolls all of it back:
+// the old password, the old sessions and a link that still works, never a new password
+// next to the attacker's live session.
+func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash string) (string, error) {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
 	}
 	defer tx.Rollback()
 
 	// Consume atomically, with purpose matched so a confirm-your-email link
 	// cannot be spent here.
 	var userID, email string
-	err = tx.QueryRowContext(r.Context(),
+	err = tx.QueryRowContext(ctx,
 		`UPDATE verification_tokens SET consumed_at = now()
 		 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
 		 RETURNING user_id, email`,
-		hashToken(req.Token), purposePasswordReset,
+		tokenHash, purposePasswordReset,
 	).Scan(&userID, &email)
-	if err != nil {
-		http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
-		return
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errProofRefused
 	}
-
-	now := time.Now()
-	hashStr := string(hash)
+	if err != nil {
+		return "", err
+	}
 
 	// Claim the row if it has never proven mailbox control. email_verified belongs
 	// in *this* guard — winning the flip is what authorizes the strip below, and
@@ -591,8 +874,8 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 	// stripped. The address is bound too, or a change racing the mail round trip
 	// would inherit a proof never made about it.
 	var claimedID string
-	err = tx.QueryRowContext(r.Context(),
-		"UPDATE users SET email_verified = true WHERE id = $1 AND email = $2 AND email_verified = false RETURNING id",
+	err = tx.QueryRowContext(ctx,
+		"UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false RETURNING id",
 		userID, email,
 	).Scan(&claimedID)
 	switch {
@@ -600,82 +883,64 @@ func (h *AuthHandler) ConfirmPasswordReset(w http.ResponseWriter, r *http.Reques
 		// This reset is the first proof of mailbox control the row has ever had,
 		// so everything it carries predates that proof and is unproven — a planted
 		// password, a planted passkey, a linked OAuth account. Delete the rows
-		// rather than blanking the hash, then write the new password into a fresh
-		// credential account.
-		if _, err := tx.ExecContext(r.Context(), "DELETE FROM accounts WHERE user_id = $1", userID); err != nil {
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-			return
-		}
-		if _, err := tx.ExecContext(r.Context(),
-			"INSERT INTO accounts (id, user_id, provider_id, account_id, password_hash, created_at, updated_at) VALUES ($1, $2, 'credential', $2, $3, $4, $4)",
-			uuid.New().String(), userID, hashStr, now,
-		); err != nil {
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-			return
+		// rather than blanking the hash; the new password goes into a fresh
+		// credential account below.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM accounts WHERE user_id = $1", userID); err != nil {
+			return "", err
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		// Nothing flipped, and the three reasons are not the same outcome. Re-read
 		// under the same guard minus the flag: if the row is gone or now holds a
 		// different address, the proof says nothing about it — change nothing.
 		var emailVerified bool
-		if err := tx.QueryRowContext(r.Context(),
+		err := tx.QueryRowContext(ctx,
 			"SELECT email_verified FROM users WHERE id = $1 AND email = $2", userID, email,
-		).Scan(&emailVerified); err != nil || !emailVerified {
+		).Scan(&emailVerified)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if !emailVerified {
 			// Commit rather than falling through to the deferred rollback: the token
 			// was consumed inside this transaction and a spent link is never revived,
 			// even though the reset itself changes nothing.
 			if err := tx.Commit(); err != nil {
-				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-				return
+				return "", err
 			}
-			http.Error(w, `{"error":"invalid or expired token"}`, http.StatusBadRequest)
-			return
+			return "", errProofRefused
 		}
 		// Already verified: its credentials belong to the owner who proved it, so
-		// update the existing credential account in place. A build where a verified
-		// row may hold no credential account — passkey-only, OAuth-only — inserts
-		// one here instead of treating zero rows as an error.
-		res, err := tx.ExecContext(r.Context(),
-			"UPDATE accounts SET password_hash = $1, updated_at = $2 WHERE user_id = $3 AND provider_id = 'credential' AND account_id = $3",
-			hashStr, now, userID,
-		)
-		if err != nil {
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-			return
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-			return
-		}
-		if n == 0 {
-			// Verified but holding no credential account (passkey-only, OAuth-only):
-			// create one rather than failing the reset.
-			if _, err := tx.ExecContext(r.Context(),
-				"INSERT INTO accounts (id, user_id, provider_id, account_id, password_hash, created_at, updated_at) VALUES ($1, $2, 'credential', $2, $3, $4, $4)",
-				uuid.New().String(), userID, hashStr, now,
-			); err != nil {
-				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-				return
-			}
-		}
+		// keep them and only replace the password.
 	default:
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+		return "", err
+	}
+
+	// The insert half covers the row stripped above and a verified row that holds no
+	// credential account (passkey-only, OAuth-only). This write must come before the
+	// session delete: it is the row an in-flight sign-in re-reads under a lock.
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO accounts (id, user_id, provider_id, account_id, password_hash, created_at, updated_at)
+		 VALUES ($1, $2, 'credential', $2, $3, $4, $4)
+		 ON CONFLICT (provider_id, account_id)
+		 DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at`,
+		uuid.New().String(), userID, passwordHash, time.Now(),
+	); err != nil {
+		return "", err
 	}
 
 	// A reset is the remedy for a compromised account, so every session dies with
 	// it — the attacker's included. No new one is minted: require a fresh sign-in.
-	if _, err := tx.ExecContext(r.Context(), "DELETE FROM sessions WHERE user_id = $1", userID); err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = $1", userID); err != nil {
+		return "", err
 	}
 
-	if err := tx.Commit(); err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
+	// So does everything else that leads back in without the new password. Here that is
+	// the user's other outstanding links; features add their own rows (trusted devices,
+	// pending 2FA challenges, OAuth codes and refresh tokens).
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL", userID,
+	); err != nil {
+		return "", err
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"success":true}`))
+	return email, tx.Commit()
 }

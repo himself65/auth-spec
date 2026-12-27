@@ -7,18 +7,22 @@ SMS-based OTP authentication using phone numbers.
 Add to **User** table:
 | Field       | Type   | Constraints |
 |-------------|--------|-------------|
-| phoneNumber | string | nullable, unique |
-| phoneVerified | boolean | default false |
+| phoneNumber | string | nullable, unique (only ever holds a number this user has proved) |
+| phoneVerified | boolean | not null, default false (set in the same statement as `phoneNumber`) |
 
 **PhoneVerificationCode**
 | Field       | Type     | Constraints                    |
 |-------------|----------|--------------------------------|
 | id          | string   | primary key                    |
+| purpose     | string   | not null (`"sign-in"` or `"attach"`) |
 | phoneNumber | string   | not null                       |
-| codeHash    | string   | not null (salted SHA-256 of the 6-digit code) |
-| attempts    | int      | default 0 (failed verifications) |
+| userId      | string   | nullable (the signed-in user attaching this number; null for sign-in) |
+| codeHash    | string   | not null (salted SHA-256 of the 6-digit code, stored as `salt:hash`) |
+| attempts    | int      | not null, default 0 (attempts spent, right or wrong) |
 | expiresAt   | datetime | not null (default: 10 minutes) |
 | createdAt   | datetime | default now                    |
+
+Unique on `(purpose, phoneNumber)`: one live code per target, enforced by the database.
 
 Same storage rules as `references/features/email-otp.md`: never persist the raw code, and use a fast hash (SHA-256 with a per-row salt) rather than bcrypt — these are short-lived and low-entropy, so slow hashing buys latency, not brute-force resistance. An SMS code is worth *more* than an email one here, because it is the credential a stolen database turns into account takeover on a channel the owner cannot revoke.
 
@@ -28,20 +32,26 @@ Same storage rules as `references/features/email-otp.md`: never persist the raw 
 - Body: `{ phoneNumber }`
 - Validate phone number format (E.164: +country code + number)
 - Generate a 6-digit numeric code (crypto-random)
-- Store the salted SHA-256 hash of the code (never the raw code) with 10-minute expiry
-- Send code via SMS (use the project's SMS service)
+- Store the salted SHA-256 hash of the code (never the raw code) with 10-minute expiry, `purpose = 'sign-in'` and `userId = NULL`, through the upsert below
+- Send code via SMS (use the project's SMS service) in the background: a slow or failed send is logged and never changes the response
 - Return 200 (always)
-- Rate limit: max 3 requests per phone per 10 minutes
+- Rate limit: max 3 requests per phone per 10 minutes, counted across `/phone/send` and `/phone/attach`
 
 **POST /api/auth/phone/verify**
 - Body: `{ phoneNumber, code }`
-- Look up the most recent unexpired code row for this phone number
-- Increment `attempts` atomically; after 5 failures delete the row and require a new send. A 6-digit code is a 20-bit secret — without a cap, an attacker walks the whole keyspace against a live code
-- Compare hashes constant-time; on success **consume the row atomically** (conditional delete gated on affected rows — see `references/pitfalls/single-use-token-race.md`) so concurrent verifies mint at most one session
-- If consumed and no User has this phone: create User + Account (providerId: "phone") with `phoneVerified = true`, create Session, return token + user
-- If consumed and the matched User has `phoneVerified = false`, that row only *claims* the number: when it has never verified any identifier (`emailVerified = false`) claim and strip it in one transaction (see `references/pitfalls/pre-account-hijack-strip.md`) before minting the Session; when it already has a verified email, return the generic 401 instead — an established account may only attach a phone from an authenticated session
-- If consumed and the matched User already has `phoneVerified = true`: this is the proven owner — do not strip; upsert the Account on `(providerId, accountId)`, create Session, return token + user
+- **Reserve the attempt in a write that commits on its own, then compare** (a rollback on the 401 path would refund the guess): `UPDATE phone_verification_code SET attempts = attempts + 1 WHERE purpose = 'sign-in' AND phone_number = $1 AND attempts < 5 AND expires_at > now() RETURNING id, code_hash`. No row means exhausted, expired or never sent: return the generic 401 without looking at the code. A 6-digit code is a 20-bit secret, and counting only after a mismatch lets a parallel burst compare thousands of guesses while the counter still reads 0
+- Compare against the returned hash, constant-time; on a match **consume the row atomically** — `DELETE … WHERE id = $1 AND code_hash = $2`, affected rows checked (`references/pitfalls/single-use-token-race.md`) — so concurrent verifies mint at most one session
+- If no User has this phone: create User + Account (providerId: "phone", accountId: the user's id, not the number, which can change hands), writing `phoneNumber` and `phoneVerified = true` in the same insert
+- If a User has it, they proved it, because an unproven number is never stored: do not strip anything; upsert the Account on `(providerId, accountId)`
+- Either way finish with `completeSignIn(userId, 'phone-otp')` and return what it returns: token + user, or a 2FA challenge when the user has 2FA enabled (`references/features/two-factor.md`). It also refuses a banned or disabled account. Never insert a Session here
 - If invalid or expired: return 401 with generic error
+
+**POST /api/auth/phone/attach** and **POST /api/auth/phone/attach/verify** — add or change the number of a signed-in user
+- Both legs require a session (an API key gets 403), a proven primary identifier, and recent authentication (`authenticatedAt` at most 15 minutes old, or a step-up): a phone number is a sign-in method, so adding one enrols a credential
+- `attach` takes `{ phoneNumber }` and works like `/phone/send`, storing `purpose = 'attach'` and the session's `userId`. Return 200 even when the number belongs to someone else, and touch no User row. Say in the SMS that the code *adds this number to an account*
+- `attach/verify` takes `{ phoneNumber, code }` and makes the same reservation with `purpose = 'attach' AND user_id = $sessionUser`, then compares and consumes
+- After the consume has committed, write number and proof together: `UPDATE users SET phone_number = $2, phone_verified = true WHERE id = $1`. A unique violation means another account has proved the number: return the same generic error as a wrong code and change nothing. The code stays spent, a deliberate exception to the same-transaction rule in `references/pitfalls/single-use-token-race.md`: the violation would abort a shared transaction and hand the code back
+- When this replaces an older number, delete the outstanding codes for the old one, and notify the user
 
 ## Implementation Rules
 
@@ -50,13 +60,14 @@ Same storage rules as `references/features/email-otp.md`: never persist the raw 
 - Generate with crypto-random, not Math.random
 - Store only the salted SHA-256 hash of the code; look up by phone number and compare hashes
 - Each code is single-use — consume with one conditional write (affected-rows check), never find-then-delete
-- Cap failed verifications at 5 per code, then delete the row and require a new send
-- Delete all previous codes for the same phone when generating a new one
+- Cap attempts at 5 per code. An exhausted row simply stops matching; only a new send replaces it. If the verifier itself errors, answer 500 and give the attempt back with an atomic decrement
+- **Issue with one upsert, never delete-then-insert**: `INSERT … ON CONFLICT (purpose, phone_number) DO UPDATE SET id = EXCLUDED.id, user_id = EXCLUDED.user_id, code_hash = EXCLUDED.code_hash, attempts = 0, expires_at = EXCLUDED.expires_at, created_at = now()`. The reasons, and the rules for a check-only endpoint, are in `references/features/email-otp.md`
 - Constant-time comparison for code verification
 - On successful verification, resolve the User through the shared sign-up gate in `SKILL.md`'s Implementation Rules rather than inserting one here; if it permits a new account, create User + Account (providerId: "phone")
 - The core **User** schema requires an email and a phone-only sign-up has none — prefer making `email` nullable. If it must stay non-null, synthesize a non-routable placeholder on the RFC 6761 reserved `.invalid` TLD (`<e164>@phone.placeholder.invalid`), leave `emailVerified` false forever, and never send mail to it or resolve it in an email-keyed "create or find user" lookup. A placeholder on a domain you actually receive mail for lets whoever reads that mailbox drive a magic link or password reset into the phone user's account. A placeholder is never itself a provable identifier: `phoneVerified` is this account's **proven primary identifier**, and every enrolment gate and unverified-account cleanup MUST read it, not the email column — otherwise phone-only users can never enrol a passkey and get reaped as unverified.
-- Set `phoneVerified` in one conditional write naming both the proven number and the unproven flag (`UPDATE user SET phone_verified = true WHERE id = $1 AND phone_number = $2 AND phone_verified = false`): the number binding stops a phone-number change racing the SMS round trip from inheriting the proof (`references/pitfalls/async-proof-value-binding.md`), and winning the flip is what authorizes stripping everything that predates it, in the same transaction (`references/pitfalls/pre-account-hijack-strip.md`). Zero rows affected has three causes and only one of them signs in: re-read the row and proceed only if it still holds the proven number and is now verified (a concurrent honest proof). If the row is gone, or its number changed, discard the proof — return the generic 401 and mint nothing (the code stays consumed; a spent code is never revived)
-- Any later write that changes `phoneNumber` must set `phoneVerified` to false in the same statement and delete outstanding codes for the old number — the flag proves the number that was verified, not the row
+- **An unproven number never enters `User.phoneNumber`.** The column is unique, so a stored claim is a reservation: anyone with a verified email could park a victim's number on their own row and turn the owner's correct code into a permanent 401 (better-auth GHSA-q747-mqgr-4gh7). A pending number lives only on its `PhoneVerificationCode` row. Reject `phoneNumber` and `phoneVerified` in the sign-up, profile and sign-in-with-email schemas, and drop them from IdP profile mapping; a sync never overwrites a verified number
+- If you are adding this to a database that already stored unproven numbers, move them to a plain, non-unique contact column in the migration. Do not teach the verify endpoint to work around them
+- SMS password reset, if you build it, acts only on a row whose number is verified; for anything else it returns the same 200 and sends nothing
 
 ## Best Practices (Industry Consensus)
 
@@ -65,4 +76,4 @@ Same storage rules as `references/features/email-otp.md`: never persist the raw 
 - **Rate limit: max 3 SMS per phone number per 10 minutes** to prevent SMS pumping fraud, where attackers trigger mass sends to premium-rate numbers for revenue share. This also serves as a cost control since every SMS has a per-message cost.
 - **International considerations:** Some countries block short codes or have carrier-level filtering. Support alphanumeric sender IDs where required, and consider geo-rate-limits (stricter limits for high-fraud regions).
 - **Cost awareness:** Each SMS costs $0.01-$0.05+ depending on country. Rate limiting is both a security and financial control. Consider CAPTCHA or device attestation before sending.
-- **Code parameters:** 6 digits, 10-minute expiry, single use. Delete all prior codes for the same number when issuing a new one. Use constant-time comparison to prevent timing attacks.
+- **Code parameters:** 6 digits, 10-minute expiry, single use. A new code replaces the previous one for the same number. Use constant-time comparison to prevent timing attacks.

@@ -11,7 +11,7 @@ Expose **both** mount points:
 - The canonical one your `WWW-Authenticate` header advertises (wherever your auth router naturally puts it).
 - The project root: `/.well-known/oauth-protected-resource` and (Mode B) `/.well-known/oauth-authorization-server`.
 
-The handlers are the same JSON document; they just need to be reachable at both URLs. better-auth ships dedicated helpers (`oAuthProtectedResourceMetadata(auth)`, `oAuthDiscoveryMetadata(auth)`) explicitly for the root re-export — that's the lesson encoded in their plugin.
+The handlers are the same JSON document; they just need to be reachable at both URLs. better-auth before 1.7 shipped dedicated helpers (`oAuthProtectedResourceMetadata(auth)`, `oAuthDiscoveryMetadata(auth)`) explicitly for the root re-export.
 
 ```typescript
 // Next.js App Router example

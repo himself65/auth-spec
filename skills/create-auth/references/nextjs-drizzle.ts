@@ -4,14 +4,19 @@
 // --- schema.ts ---
 import { pgTable, text, boolean, timestamp, unique } from "drizzle-orm/pg-core";
 
+// Every timestamp has `withTimezone: true`, so it stores an instant. Without it `defaultNow()`
+// writes local time in whatever time zone the database session has, while this code writes UTC.
+// Converting an existing column needs an explicit `USING col AT TIME ZONE 'UTC'`.
+
 export const users = pgTable("users", {
   id: text("id").primaryKey(),
-  email: text("email").unique().notNull(),
+  // Named, because sign-up checks that this is the constraint a failed insert hit
+  email: text("email").unique("users_email_unique").notNull(),
   name: text("name"),
   image: text("image"),
   emailVerified: boolean("email_verified").default(false).notNull(),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
 export const sessions = pgTable("sessions", {
@@ -19,11 +24,18 @@ export const sessions = pgTable("sessions", {
   userId: text("user_id")
     .references(() => users.id)
     .notNull(),
-  token: text("token").unique().notNull(),
-  expiresAt: timestamp("expires_at").notNull(),
+  // SHA-256 of the raw token, which is never stored
+  tokenHash: text("token_hash").unique().notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   ipAddress: text("ip_address"),
   userAgent: text("user_agent"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  // When the user last proved who they are. Rotating a session copies it unchanged;
+  // "recently signed in" checks read this column, never createdAt. When adding it to a live
+  // table, backfill it from createdAt, or every old session counts as just signed in.
+  authenticatedAt: timestamp("authenticated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
 export const accounts = pgTable("accounts", {
@@ -34,8 +46,8 @@ export const accounts = pgTable("accounts", {
   providerId: text("provider_id").notNull(),
   accountId: text("account_id").notNull(),
   passwordHash: text("password_hash"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [unique().on(table.providerId, table.accountId)]);
 
 // One table serves both the verify-email and password-reset flows; `purpose`
@@ -51,9 +63,9 @@ export const verificationTokens = pgTable("verification_tokens", {
   purpose: text("purpose").notNull(),
   email: text("email").notNull(),
   tokenHash: text("token_hash").unique().notNull(),
-  expiresAt: timestamp("expires_at").notNull(),
-  consumedAt: timestamp("consumed_at"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
 // --- lib/email.ts ---
@@ -79,37 +91,197 @@ export function isValidEmail(email: string): boolean {
   return email.length <= 254 && EMAIL_SHAPE.test(email);
 }
 
-// --- lib/verification.ts ---
-import { and, eq, gt, isNull } from "drizzle-orm";
-import { db } from "@/lib/db";
-import { verificationTokens } from "@/lib/schema";
+// --- lib/password.ts ---
+// bcrypt reads only 72 bytes and bcryptjs drops the rest silently, so the upper bound is in
+// bytes: two long passwords that share a prefix must not open the same account.
+export function isValidPassword(password: unknown): password is string {
+  return (
+    typeof password === "string" && password.length >= 8 && Buffer.byteLength(password, "utf8") <= 72
+  );
+}
 
-export type VerificationPurpose = "verify-email" | "password-reset";
+// --- lib/errors.ts ---
+interface DriverError {
+  code: string;
+  constraint?: string; // node-postgres
+  constraint_name?: string; // postgres.js
+}
 
-const VERIFY_EMAIL_TTL_MS = 24 * 60 * 60 * 1000;
-const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+// Drizzle wraps the driver's error, and the wrapper's message is the SQL plus its bound
+// parameters. So follow `cause` to the error that carries a code, and never read a message:
+// matching "unique" there misses a real duplicate and fires on a user who is named "unique".
+function driverError(err: unknown): DriverError | null {
+  for (let e = err as any, i = 0; e && i < 5; e = e.cause, i++) {
+    if (typeof e.code === "string") return e;
+  }
+  return null;
+}
+
+// 23505 is PostgreSQL's unique_violation
+export function isUniqueViolation(err: unknown, constraint: string): boolean {
+  const driver = driverError(err);
+  return (
+    driver?.code === "23505" &&
+    (driver.constraint ?? driver.constraint_name) === constraint
+  );
+}
+
+// Name and code only: those bound parameters are password hashes and email addresses.
+export function logError(where: string, err: unknown): void {
+  const name = err instanceof Error ? err.name : "unknown error";
+  console.error(`[auth] ${where} failed: ${name} ${driverError(err)?.code ?? ""}`);
+}
+
+// --- lib/http.ts ---
+import { NextResponse } from "next/server";
+import { logError } from "@/lib/errors";
+
+class InvalidBodyError extends Error {}
+
+// Every route runs inside this. A store failure is logged and answered as a JSON 500: never as
+// raw error text the client cannot parse, and never as a success for a write that did not happen.
+export function handle(route: (request: Request) => Promise<Response>) {
+  return async (request: Request): Promise<Response> => {
+    let res: Response;
+    try {
+      res = await route(request);
+    } catch (err) {
+      if (err instanceof InvalidBodyError) {
+        res = NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+      } else {
+        logError(`${request.method} ${new URL(request.url).pathname}`, err);
+        res = NextResponse.json({ error: "Internal server error" }, { status: 500 });
+      }
+    }
+    // Set here once, so that errors carry it too. These responses hold tokens and profiles, and a
+    // cached GET /session keeps saying "signed in" after the session has ended.
+    res.headers.set("Cache-Control", "no-store");
+    return res;
+  };
+}
+
+// A body that is not a JSON object is a 400 from handle(), before the route looks at an address,
+// so it is the same for known and unknown accounts. Body types declare every field `unknown`,
+// because the client decides what it sends: the compiler then insists on a type check before a
+// value reaches bcrypt, a hash or a query.
+export async function readBody<T extends object>(request: Request): Promise<Partial<T>> {
+  const body: unknown = await request.json().catch(() => null);
+  if (typeof body !== "object" || body === null) throw new InvalidBodyError();
+  return body;
+}
+
+// The one header your proxy overwrites on every request (cf-connecting-ip, x-real-ip, or your
+// platform's equivalent). Never x-forwarded-for's first entry: a proxy that appends to that
+// header leaves it exactly as the client sent it. A route handler has no socket to fall back
+// on, so unset means null, not a guess.
+const CLIENT_IP_HEADER = process.env.CLIENT_IP_HEADER;
+
+export interface ClientInfo {
+  ipAddress: string | null;
+  userAgent: string | null;
+}
+
+export function clientInfo(request: Request): ClientInfo {
+  return {
+    ipAddress: CLIENT_IP_HEADER ? request.headers.get(CLIENT_IP_HEADER) : null,
+    userAgent: request.headers.get("user-agent"),
+  };
+}
+
+// --- lib/mail.ts ---
+import { after } from "next/server";
+import { logError } from "@/lib/errors";
 
 // Public origin the emailed links point at — read it from the environment in a
 // real app; a constant here keeps this reference free of a config layer.
 const APP_ORIGIN = "https://app.example.com";
 
-// Either `db` or the handle `db.transaction()` passes its callback. They are
-// distinct types in drizzle, so accept both — sign-up issues a token inside its
-// own transaction, while the standalone routes call these helpers on `db`.
-type Executor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-export interface VerificationEmail {
+interface Mail {
   to: string;
   subject: string;
-  link: string;
+  text: string;
 }
 
+// This reference ships no mail transport: put your provider's SDK here (Resend,
+// SES, Postmark, …). The raw token travels in the mail and nowhere else — never
+// log it, never return it in a response.
+const sendMail = null as ((mail: Mail) => Promise<void>) | null;
+
+export function warnIfNoMailTransport(): void {
+  if (!sendMail) {
+    console.warn("[auth] No mail transport: nobody can confirm an address, so nobody can sign in.");
+  }
+}
+
+// Work that only one branch does (mail goes out only when the address has an account) must
+// change neither the latency nor the status of the response. `after` (Next.js 15.1+) runs it once
+// the response is sent, on serverless too, where a bare unawaited promise may be frozen mid-flight.
+export function inBackground(label: string, work: () => Promise<void>): void {
+  after(async () => {
+    try {
+      await work();
+    } catch (err) {
+      logError(label, err);
+    }
+  });
+}
+
+export async function sendVerifyEmailLink(to: string, token: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "Confirm your email address",
+    // The link activates the password chosen at sign-up, whoever chose it, so say so
+    text: `Someone created an account with this address and a password. If that was you, confirm it: ${APP_ORIGIN}/verify-email?token=${token}\nIf it was not you, do not open the link.`,
+  });
+}
+
+export async function sendPasswordResetLink(to: string, token: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "Reset your password",
+    text: `Choose a new password: ${APP_ORIGIN}/reset-password?token=${token}`,
+  });
+}
+
+// The other half of the opaque sign-up. The response cannot say "already registered", so the
+// mailbox does; without this a returning owner waits for a link that never comes.
+export async function sendAlreadyRegisteredNotice(to: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "You already have an account",
+    text: `Someone tried to sign up with this address, which already has an account.\nSign in: ${APP_ORIGIN}/sign-in\nForgot your password: ${APP_ORIGIN}/forgot-password`,
+  });
+}
+
+export async function sendPasswordChangedNotice(to: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "Your password was reset",
+    text: `Your password was reset and every device was signed out.\nIf this was not you, reset it again: ${APP_ORIGIN}/forgot-password`,
+  });
+}
+
+// --- instrumentation.ts ---
+// Next.js calls register() once when the server starts
+import { warnIfNoMailTransport } from "@/lib/mail";
+
+export function register(): void {
+  warnIfNoMailTransport();
+}
+
+// --- lib/token.ts ---
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Only this hash is ever written to the database.
-export async function hashVerificationToken(token: string): Promise<string> {
+// The raw value of a session or link token: 32 random bytes
+export function newToken(): string {
+  return toHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+// Only this hash is ever written to the database, so a leaked copy holds nothing usable. A fast
+// hash is enough because the token is random: there is nothing to guess.
+export async function hashToken(token: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(token)
@@ -117,15 +289,31 @@ export async function hashVerificationToken(token: string): Promise<string> {
   return toHex(new Uint8Array(digest));
 }
 
-// Drops the user's outstanding tokens of this purpose, then mints one 32-byte
-// token. Returns the raw token — the caller puts it in the link and nowhere else.
+// --- lib/verification.ts ---
+import { and, eq, gt, isNull } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { verificationTokens } from "@/lib/schema";
+import { hashToken, newToken } from "@/lib/token";
+
+export type VerificationPurpose = "verify-email" | "password-reset";
+
+const VERIFY_EMAIL_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+
+// Either `db` or the handle `db.transaction()` passes its callback. They are
+// distinct types in drizzle, so accept both — sign-up issues a token inside its
+// own transaction, while the standalone routes call these helpers on `db`.
+type Executor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// Drops the user's outstanding tokens of this purpose, then mints one. Returns the raw
+// token — the caller puts it in the link and nowhere else.
 export async function issueVerificationToken(
   tx: Executor,
   purpose: VerificationPurpose,
   userId: string,
   email: string
 ): Promise<string> {
-  const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const token = newToken();
   const ttlMs =
     purpose === "verify-email" ? VERIFY_EMAIL_TTL_MS : PASSWORD_RESET_TTL_MS;
 
@@ -142,18 +330,42 @@ export async function issueVerificationToken(
     userId,
     purpose,
     email,
-    tokenHash: await hashVerificationToken(token),
+    tokenHash: await hashToken(token),
     expiresAt: new Date(Date.now() + ttlMs),
   });
 
   return token;
 }
 
+// Unknown, expired, already-consumed and wrong-`purpose` tokens are all the same
+// answer, so callers can only return the one generic error.
+function isLive(purpose: VerificationPurpose, tokenHash: string) {
+  return and(
+    eq(verificationTokens.tokenHash, tokenHash),
+    eq(verificationTokens.purpose, purpose),
+    isNull(verificationTokens.consumedAt),
+    gt(verificationTokens.expiresAt, new Date())
+  );
+}
+
+// Names the user to lock, and lets a route refuse a dead token before it pays for a
+// password hash. It decides nothing else: consumeVerificationToken is what picks the
+// one winner.
+export async function findLiveTokenUserId(
+  purpose: VerificationPurpose,
+  tokenHash: string
+): Promise<string | null> {
+  const [row] = await db
+    .select({ userId: verificationTokens.userId })
+    .from(verificationTokens)
+    .where(isLive(purpose, tokenHash));
+  return row?.userId ?? null;
+}
+
 // Consumes the token with a single conditional write gated on `consumed_at IS
 // NULL` — never find-then-update, or two concurrent requests both redeem it.
 // The row that comes back is the proof: whose it is, and which address it was
-// issued for. Unknown, expired, already-consumed and wrong-`purpose` tokens are
-// all the same answer, so callers can only return the one generic error.
+// issued for.
 export async function consumeVerificationToken(
   tx: Executor,
   purpose: VerificationPurpose,
@@ -162,14 +374,7 @@ export async function consumeVerificationToken(
   const consumed = await tx
     .update(verificationTokens)
     .set({ consumedAt: new Date() })
-    .where(
-      and(
-        eq(verificationTokens.tokenHash, tokenHash),
-        eq(verificationTokens.purpose, purpose),
-        isNull(verificationTokens.consumedAt),
-        gt(verificationTokens.expiresAt, new Date())
-      )
-    )
+    .where(isLive(purpose, tokenHash))
     .returning({
       userId: verificationTokens.userId,
       email: verificationTokens.email,
@@ -178,70 +383,163 @@ export async function consumeVerificationToken(
   return consumed.length === 1 ? consumed[0] : null;
 }
 
-// This reference ships no mail transport: compose the message here and hand it
-// to your provider's SDK (Resend, SES, Postmark, …) at the marked line. The raw
-// token travels in this link and nowhere else — never log it, never return it in
-// a response. Delivery failures must not propagate: both send endpoints answer
-// 200 whether or not the address has an account. The composed message is
-// returned so a test can assert on exactly what would go out.
-export async function sendVerificationLink(
-  purpose: VerificationPurpose,
-  email: string,
-  token: string
-): Promise<VerificationEmail> {
-  const path = purpose === "verify-email" ? "/verify-email" : "/reset-password";
-  const message: VerificationEmail = {
-    to: email,
-    subject:
-      purpose === "verify-email"
-        ? "Confirm your email address"
-        : "Reset your password",
-    link: `${APP_ORIGIN}${path}?token=${token}`,
-  };
+// --- lib/session.ts ---
+import { and, eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { accounts, sessions, users } from "@/lib/schema";
+import { hashToken, newToken } from "@/lib/token";
+import type { ClientInfo } from "@/lib/http";
 
-  // Send `message` with your provider here.
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-  return message;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// Every transaction that changes an existing user's credentials, tokens or sessions starts by
+// locking the user row, here or with FOR SHARE in completeSignIn. One common first lock makes them
+// take turns instead of deadlocking. NO KEY, because a plain FOR UPDATE also blocks the
+// foreign-key check of every concurrent insert that points at this user.
+export async function lockUser(tx: Tx, userId: string): Promise<void> {
+  await tx
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.id, userId))
+    .for("no key update");
+}
+
+// How the caller proved who they are. A new sign-in feature adds its kind here ("magic-link",
+// "passkey", "oauth", ...) and calls completeSignIn; it never inserts a session itself.
+export type SignInMethod = { kind: "password"; verifiedHash: string };
+
+export interface SignedIn {
+  user: { id: string; email: string; name: string | null };
+  token: string;
+}
+
+// The raw insert. Not exported: only completeSignIn may call it. Returns the raw token, which
+// exists nowhere else.
+async function createSession(
+  tx: Tx,
+  userId: string,
+  client: ClientInfo
+): Promise<string> {
+  const token = newToken();
+  const now = Date.now();
+
+  await tx.insert(sessions).values({
+    id: crypto.randomUUID(),
+    userId,
+    tokenHash: await hashToken(token),
+    expiresAt: new Date(now + SESSION_TTL_MS),
+    authenticatedAt: new Date(now),
+    ...client,
+  });
+
+  return token;
+}
+
+// The only way to get a session. The caller has already verified the proof (bcrypt is far too
+// slow to run while holding locks), so everything that proof relied on is read again here,
+// under a lock, in the transaction that inserts the session. Without that, a sign-in that read
+// the old hash before a password reset committed would insert its session after the reset had
+// deleted them all, and survive it. FOR SHARE makes the two take turns: either the reset waits
+// and then deletes this session, or this waits and then sees the new hash and refuses.
+//
+// Returns null when the sign-in must be refused; the caller answers with its generic 401.
+export async function completeSignIn(
+  userId: string,
+  method: SignInMethod,
+  client: ClientInfo
+): Promise<SignedIn | null> {
+  return db.transaction(async (tx) => {
+    // Lock the user row before the credential row, the same order the reset takes them in
+    const [user] = await tx
+      .select()
+      .from(users)
+      .where(eq(users.id, userId))
+      .for("share");
+
+    // A build that can ban, disable or soft-delete users refuses them here. GET /session must
+    // refuse them too, or a session that the ban failed to delete keeps working.
+    if (!user) return null;
+
+    if (method.kind === "password") {
+      if (!user.emailVerified) return null;
+
+      const [credential] = await tx
+        .select({ passwordHash: accounts.passwordHash })
+        .from(accounts)
+        .where(
+          and(eq(accounts.providerId, "credential"), eq(accounts.accountId, userId))
+        )
+        .for("share");
+      if (credential?.passwordHash !== method.verifiedHash) return null;
+    }
+
+    // A build with two-factor auth returns a challenge here, for every method that does not
+    // already satisfy it, and inserts nothing
+
+    const token = await createSession(tx, user.id, client);
+    return { user: { id: user.id, email: user.email, name: user.name }, token };
+  });
 }
 
 // --- app/api/auth/sign-up/route.ts ---
-// `db` and `eq` are imported by the lib/verification.ts section above; in a real
-// project each file repeats the imports it uses.
-import { users, accounts, sessions } from "@/lib/schema";
+// `db`, `eq` and `and` are imported by the lib sections above; in a real project
+// each file repeats the imports it uses.
+import { users, accounts, sessions, verificationTokens } from "@/lib/schema";
 import { normalizeEmail, isValidEmail } from "@/lib/email";
+import { isValidPassword } from "@/lib/password";
+import { isUniqueViolation } from "@/lib/errors";
+import { handle, readBody, clientInfo } from "@/lib/http";
+import {
+  inBackground,
+  sendVerifyEmailLink,
+  sendPasswordResetLink,
+  sendAlreadyRegisteredNotice,
+  sendPasswordChangedNotice,
+} from "@/lib/mail";
 import { hash } from "bcryptjs";
 import { NextResponse } from "next/server";
 
-export async function POST(request: Request) {
-  const { email: rawEmail, password, name } = await request.json();
+type SignUpBody = { email: unknown; password: unknown; name: unknown };
+
+// Both outcomes answer with exactly this. There is no user and no token in it: a made-up token
+// would itself be the oracle, since one GET /session tells it from a real one. So sign-up
+// cannot also sign the user in; they do that after confirming the address.
+const checkEmail = () => NextResponse.json({ status: "check_email" });
+
+// Rate limit it per address and per IP: like the two send routes below, it mails on demand.
+export const POST = handle(async (request) => {
+  const { email: rawEmail, password, name } = await readBody<SignUpBody>(request);
   // Canonicalize before validating, so lookups and the unique constraint see one
   // spelling per address
   const email = normalizeEmail(rawEmail);
 
-  if (!email || !isValidEmail(email) || !password || password.length < 8) {
+  if (
+    !email ||
+    !isValidEmail(email) ||
+    !isValidPassword(password)
+  ) {
     return NextResponse.json(
-      { error: "Invalid email or password (min 8 chars)" },
+      { error: "Invalid email or password (8 characters to 72 bytes)" },
       { status: 400 }
     );
   }
 
   // Always hash the password to prevent timing-based email enumeration
   const userId = crypto.randomUUID();
-  const sessionToken = crypto.randomUUID();
   const passwordHash = await hash(password, 12);
-  const userAgent = request.headers.get("user-agent");
-  // x-forwarded-for is only trustworthy behind a proxy you control
-  const ipAddress =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null;
 
-  let verifyToken = "";
+  let verifyToken: string;
 
   try {
-    await db.transaction(async (tx) => {
+    // One transaction: a user row stored without its credential would hold the address while
+    // nobody can sign in to it, and every retry would look like a duplicate
+    verifyToken = await db.transaction(async (tx) => {
       await tx.insert(users).values({
         id: userId,
         email,
-        name: name ?? null,
+        name: typeof name === "string" ? name : null,
       });
       await tx.insert(accounts).values({
         id: crypto.randomUUID(),
@@ -250,131 +548,88 @@ export async function POST(request: Request) {
         accountId: userId,
         passwordHash,
       });
-      await tx.insert(sessions).values({
-        id: crypto.randomUUID(),
-        userId,
-        token: sessionToken,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        ipAddress,
-        userAgent,
-      });
       // Issue the confirmation token alongside the row it proves. Nothing else
       // in a password-only build ever sets emailVerified, and a row that never
       // proves an identifier is reaped.
-      verifyToken = await issueVerificationToken(
-        tx,
-        "verify-email",
-        userId,
-        email
-      );
+      return issueVerificationToken(tx, "verify-email", userId, email);
     });
   } catch (err: unknown) {
-    // Unique constraint violation (duplicate email) — return fake success
-    // to prevent email enumeration. The dummy token won't resolve to a session.
-    if (
-      err instanceof Error &&
-      (err.message.includes("unique") || err.message.includes("duplicate"))
-    ) {
-      return NextResponse.json({
-        user: { id: crypto.randomUUID(), email, name: name ?? null },
-        token: crypto.randomUUID(),
-      });
-    }
-    throw err;
+    // Only a taken email gets the duplicate reply. Anything else is a real failure, and calling
+    // it a duplicate would turn an outage into "check your email" with no account behind it.
+    if (!isUniqueViolation(err, "users_email_unique")) throw err;
+
+    inBackground("already-registered notice", () => sendAlreadyRegisteredNotice(email));
+    return checkEmail();
   }
 
-  // Sent after the commit, so a mail failure cannot roll back the new account.
-  // The duplicate-email path returns above without reaching this — a fake
-  // success has no token to send.
-  await sendVerificationLink("verify-email", email, verifyToken);
-
-  return NextResponse.json({
-    user: { id: userId, email, name: name ?? null },
-    token: sessionToken,
-  });
-}
+  // Sent after the commit, so a mail failure cannot roll back the new account. It is
+  // not fatal either, since verify-email/send reissues.
+  inBackground("verification mail", () => sendVerifyEmailLink(email, verifyToken));
+  return checkEmail();
+});
 
 // --- app/api/auth/sign-in/route.ts ---
-import { compare } from "bcryptjs";
+import { compare, hashSync } from "bcryptjs";
+import { completeSignIn, lockUser } from "@/lib/session";
 
-export async function POST(request: Request) {
-  const { email: rawEmail, password } = await request.json();
+type SignInBody = { email: unknown; password: unknown };
+
+// Verified against when the address has no password, so an unknown address costs the same
+// bcrypt run as a known one. Generated when the module loads, with the cost sign-up uses, so it
+// is always well-formed: a malformed hash fails instantly and becomes the oracle it should close.
+const DUMMY_PASSWORD_HASH = hashSync(crypto.randomUUID(), 12);
+
+const invalidCredentials = () =>
+  NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+
+export const POST = handle(async (request) => {
+  const { email: rawEmail, password } = await readBody<SignInBody>(request);
   // Canonicalize the email the same way sign-up does before the lookup
   const email = normalizeEmail(rawEmail);
 
-  if (!email) {
-    return NextResponse.json(
-      { error: "Invalid credentials" },
-      { status: 401 }
-    );
+  // Before the lookup, so a malformed body fails the same way for known and unknown addresses
+  if (!email || typeof password !== "string") {
+    return invalidCredentials();
   }
 
-  const user = await db
-    .select()
+  const [user] = await db
+    .select({
+      id: users.id,
+      emailVerified: users.emailVerified,
+      passwordHash: accounts.passwordHash,
+    })
     .from(users)
+    .leftJoin(
+      accounts,
+      and(eq(accounts.providerId, "credential"), eq(accounts.accountId, users.id))
+    )
     .where(eq(users.email, email))
     .limit(1);
 
-  if (user.length === 0) {
-    return NextResponse.json(
-      { error: "Invalid credentials" },
-      { status: 401 }
-    );
+  // Exactly one bcrypt run on every path. bcryptjs also cuts what it compares at 72 bytes, so
+  // anything longer would match on its prefix; no stored password is longer.
+  const valid =
+    (await compare(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH)) &&
+    Buffer.byteLength(password, "utf8") <= 72;
+
+  // An unconfirmed address gets the same 401 as a wrong password. "Confirm your email first"
+  // would answer the question sign-up refused to, so the sign-in page shows everyone a
+  // "resend confirmation" link (verify-email/send) instead.
+  if (!user?.passwordHash || !valid || !user.emailVerified) {
+    return invalidCredentials();
   }
 
-  const account = await db
-    .select()
-    .from(accounts)
-    .where(eq(accounts.userId, user[0].id))
-    .limit(1);
+  const signedIn = await completeSignIn(
+    user.id,
+    { kind: "password", verifiedHash: user.passwordHash },
+    clientInfo(request)
+  );
 
-  if (!account[0]?.passwordHash) {
-    return NextResponse.json(
-      { error: "Invalid credentials" },
-      { status: 401 }
-    );
-  }
-
-  const valid = await compare(password, account[0].passwordHash);
-  if (!valid) {
-    return NextResponse.json(
-      { error: "Invalid credentials" },
-      { status: 401 }
-    );
-  }
-
-  const sessionToken = crypto.randomUUID();
-  const userAgent = request.headers.get("user-agent");
-  // x-forwarded-for is only trustworthy behind a proxy you control
-  const ipAddress =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null;
-  await db.insert(sessions).values({
-    id: crypto.randomUUID(),
-    userId: user[0].id,
-    token: sessionToken,
-    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    ipAddress,
-    userAgent,
-  });
-
-  return NextResponse.json({
-    user: { id: user[0].id, email: user[0].email, name: user[0].name },
-    token: sessionToken,
-  });
-}
+  return signedIn ? NextResponse.json(signedIn) : invalidCredentials();
+});
 
 // --- app/api/auth/session/route.ts ---
-// A route handler builds a fresh response on every branch, so the header goes on
-// whatever comes back rather than being repeated at each return — that way the 401
-// carries it too. Without it the browser disk-caches this GET and keeps replaying
-// "signed in" with a stale profile after the session has expired server-side.
-export async function GET(request: Request) {
-  const res = await readSession(request);
-  res.headers.set("Cache-Control", "no-store");
-  return res;
-}
-
-async function readSession(request: Request) {
+export const GET = handle(async (request) => {
   const token =
     request.headers.get("authorization")?.replace("Bearer ", "") ?? null;
   if (!token) {
@@ -384,43 +639,50 @@ async function readSession(request: Request) {
   const session = await db
     .select()
     .from(sessions)
-    .where(eq(sessions.token, token))
+    .where(eq(sessions.tokenHash, await hashToken(token)))
     .limit(1);
 
   if (session.length === 0 || session[0].expiresAt < new Date()) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const user = await db
+  const [user] = await db
     .select()
     .from(users)
     .where(eq(users.id, session[0].userId))
     .limit(1);
 
+  // The ban check from completeSignIn goes here as well
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   return NextResponse.json({
-    user: { id: user[0].id, email: user[0].email, name: user[0].name },
+    user: { id: user.id, email: user.email, name: user.name },
     expiresAt: session[0].expiresAt,
   });
-}
+});
 
 // --- app/api/auth/sign-out/route.ts ---
-export async function POST(request: Request) {
+export const POST = handle(async (request) => {
   const token =
     request.headers.get("authorization")?.replace("Bearer ", "") ?? null;
   if (token) {
-    await db.delete(sessions).where(eq(sessions.token, token));
+    // The delete decides the answer. No row is fine, the session is already gone; an
+    // error becomes a 500 in handle(), because "signed out" must not be said of a live token.
+    await db.delete(sessions).where(eq(sessions.tokenHash, await hashToken(token)));
   }
   return NextResponse.json({ success: true });
-}
+});
 
 // --- app/api/auth/verify-email/send/route.ts ---
-// Sign-up calls issueVerificationToken + sendVerificationLink directly; this
-// route exists for resends. Rate limit it per address and per IP (3 per hour is
-// reasonable) — it sends mail on demand.
-type VerifyEmailSendBody = { email?: string };
+// Sign-up issues its own token and mail; this route exists for resends. Rate
+// limit it per address and per IP (3 per hour is reasonable) — it sends mail on
+// demand.
+type VerifyEmailSendBody = { email: unknown };
 
-export async function POST(request: Request) {
-  const { email: rawEmail } = (await request.json()) as VerifyEmailSendBody;
+export const POST = handle(async (request) => {
+  const { email: rawEmail } = await readBody<VerifyEmailSendBody>(request);
   // Canonicalize the email the same way sign-up does before the lookup
   const email = normalizeEmail(rawEmail);
 
@@ -431,40 +693,54 @@ export async function POST(request: Request) {
   const user = await db
     .select()
     .from(users)
-    .where(eq(users.email, email))
+    .where(and(eq(users.email, email), eq(users.emailVerified, false)))
     .limit(1);
 
   if (user.length > 0) {
-    const token = await issueVerificationToken(
-      db,
-      "verify-email",
-      user[0].id,
-      email
-    );
-    await sendVerificationLink("verify-email", email, token);
+    inBackground("verification mail", async () => {
+      const token = await issueVerificationToken(
+        db,
+        "verify-email",
+        user[0].id,
+        email
+      );
+      await sendVerifyEmailLink(email, token);
+    });
   }
 
   // Same 200 whether or not the address has an account — this endpoint must not
   // reveal which addresses are registered.
   return NextResponse.json({ success: true });
-}
+});
 
 // --- app/api/auth/verify-email/confirm/route.ts ---
-type VerifyEmailConfirmBody = { token?: string };
+type VerifyEmailConfirmBody = { token: unknown };
 
-export async function POST(request: Request) {
-  const { token } = (await request.json()) as VerifyEmailConfirmBody;
+export const POST = handle(async (request) => {
+  const { token } = await readBody<VerifyEmailConfirmBody>(request);
 
-  if (!token) {
+  if (typeof token !== "string" || !token) {
     return NextResponse.json(
       { error: "Invalid or expired token" },
       { status: 400 }
     );
   }
 
-  const tokenHash = await hashVerificationToken(token);
+  const tokenHash = await hashToken(token);
+
+  const userId = await findLiveTokenUserId("verify-email", tokenHash);
+  if (!userId) {
+    return NextResponse.json(
+      { error: "Invalid or expired token" },
+      { status: 400 }
+    );
+  }
 
   const verified = await db.transaction(async (tx) => {
+    // Before the token, or a reset that holds this user and is deleting this token
+    // deadlocks with us
+    await lockUser(tx, userId);
+
     const proof = await consumeVerificationToken(tx, "verify-email", tokenHash);
     if (!proof) {
       return false;
@@ -496,14 +772,14 @@ export async function POST(request: Request) {
   }
 
   return NextResponse.json({ success: true });
-}
+});
 
 // --- app/api/auth/password-reset/request/route.ts ---
 // Same contract as verify-email/send, including the rate limit.
-type PasswordResetRequestBody = { email?: string };
+type PasswordResetRequestBody = { email: unknown };
 
-export async function POST(request: Request) {
-  const { email: rawEmail } = (await request.json()) as PasswordResetRequestBody;
+export const POST = handle(async (request) => {
+  const { email: rawEmail } = await readBody<PasswordResetRequestBody>(request);
   const email = normalizeEmail(rawEmail);
 
   if (!email) {
@@ -517,44 +793,68 @@ export async function POST(request: Request) {
     .limit(1);
 
   if (user.length > 0) {
-    const token = await issueVerificationToken(
-      db,
-      "password-reset",
-      user[0].id,
-      email
-    );
-    await sendVerificationLink("password-reset", email, token);
+    inBackground("password reset mail", async () => {
+      const token = await issueVerificationToken(
+        db,
+        "password-reset",
+        user[0].id,
+        email
+      );
+      await sendPasswordResetLink(email, token);
+    });
   }
 
   return NextResponse.json({ success: true });
-}
+});
 
 // --- app/api/auth/password-reset/confirm/route.ts ---
-type PasswordResetConfirmBody = { token?: string; password?: string };
+type PasswordResetConfirmBody = { token: unknown; password: unknown };
 
-export async function POST(request: Request) {
-  const { token, password } = (await request.json()) as PasswordResetConfirmBody;
+export const POST = handle(async (request) => {
+  const { token, password } = await readBody<PasswordResetConfirmBody>(request);
 
   // Validate the new password before the token is touched — a rejected password
   // must not burn the link, and only failures after the consume are unrecoverable
-  if (!token || !password || password.length < 8) {
+  if (
+    typeof token !== "string" ||
+    !token ||
+    !isValidPassword(password)
+  ) {
     return NextResponse.json(
-      { error: "Invalid token or password (min 8 chars)" },
+      { error: "Invalid token or password (8 characters to 72 bytes)" },
       { status: 400 }
     );
   }
 
-  const tokenHash = await hashVerificationToken(token);
+  const tokenHash = await hashToken(token);
+  const userId = await findLiveTokenUserId("password-reset", tokenHash);
+  if (!userId) {
+    return NextResponse.json(
+      { error: "Invalid or expired token" },
+      { status: 400 }
+    );
+  }
+
+  // Before the consume as well (and run the breach check here, if the build has one):
+  // everything fallible or slow belongs on this side of it
   const passwordHash = await hash(password, 12);
 
-  const reset = await db.transaction(async (tx) => {
+  // One transaction: an error leaves the old password, the old sessions and a usable
+  // link, never a new password with the attacker's session still alive. A refused
+  // proof returns instead of throwing, so the consume stands.
+  const resetEmail = await db.transaction(async (tx) => {
+    // First, whatever the user signs in with: completeSignIn locks this row for every
+    // method, so a sign-in in progress either commits its session before the delete
+    // below or starts after us
+    await lockUser(tx, userId);
+
     const proof = await consumeVerificationToken(
       tx,
       "password-reset",
       tokenHash
     );
     if (!proof) {
-      return false;
+      return null;
     }
 
     // A never-verified row has had no proof of mailbox control until now, so
@@ -579,19 +879,20 @@ export async function POST(request: Request) {
     if (claimed.length === 1) {
       await tx.delete(accounts).where(eq(accounts.userId, proof.userId));
     } else {
-      const user = await tx
-        .select()
-        .from(users)
-        .where(eq(users.id, proof.userId))
-        .limit(1);
-
       // Nothing flipped for one of three reasons, and they are not the same
       // outcome: the row is gone, or it now holds a different address — the
-      // proof is not about it, so mint nothing — or it was already verified,
+      // proof is not about it, so change nothing — or it was already verified,
       // in which case its credentials belong to the owner who proved it and
-      // the password is replaced in place.
-      if (user.length === 0 || user[0].email !== proof.email) {
-        return false;
+      // the password is replaced in place. The same write without the flag
+      // tells them apart.
+      const current = await tx
+        .update(users)
+        .set({ emailVerified: true, updatedAt: new Date() })
+        .where(and(eq(users.id, proof.userId), eq(users.email, proof.email)))
+        .returning({ id: users.id });
+
+      if (current.length === 0) {
+        return null;
       }
 
       const updated = await tx
@@ -622,16 +923,29 @@ export async function POST(request: Request) {
     // A reset is the remedy for a compromised account, so the attacker's session
     // must not survive it. Mint none — require a fresh sign-in.
     await tx.delete(sessions).where(eq(sessions.userId, proof.userId));
+    // Nor may any other way back in without the new password: every unspent link
+    // here (a change-email link in a build that has one would hand the account
+    // over), and refresh tokens, trusted devices and pending 2FA challenges in a
+    // build that has them
+    await tx
+      .delete(verificationTokens)
+      .where(
+        and(
+          eq(verificationTokens.userId, proof.userId),
+          isNull(verificationTokens.consumedAt)
+        )
+      );
 
-    return true;
+    return proof.email;
   });
 
-  if (!reset) {
+  if (!resetEmail) {
     return NextResponse.json(
       { error: "Invalid or expired token" },
       { status: 400 }
     );
   }
 
+  inBackground("password changed notice", () => sendPasswordChangedNotice(resetEmail));
   return NextResponse.json({ success: true });
-}
+});

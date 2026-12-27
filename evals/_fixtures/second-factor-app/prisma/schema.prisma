@@ -1,0 +1,85 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id            String     @id @default(uuid())
+  email         String     @unique
+  emailVerified Boolean    @default(false)
+  phoneNumber   String?    @unique
+  phoneVerified Boolean    @default(false)
+  passwordHash  String?
+  createdAt     DateTime   @default(now())
+  sessions      Session[]
+  twoFactor     TwoFactor?
+  challenges    TwoFactorChallenge[]
+  passkeys      Passkey[]
+  apiKeys       ApiKey[]
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+}
+
+model EmailToken {
+  id        String   @id @default(uuid())
+  purpose   String
+  email     String
+  tokenHash String   @unique
+  expiresAt DateTime
+}
+
+model PhoneCode {
+  phoneNumber String   @id
+  codeHash    String
+  attempts    Int      @default(0)
+  expiresAt   DateTime
+}
+
+model TwoFactor {
+  userId  String  @id
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  secret  String
+  enabled Boolean @default(false)
+}
+
+model TwoFactorChallenge {
+  id        String   @id @default(uuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempts  Int      @default(0)
+  expiresAt DateTime
+}
+
+model Passkey {
+  id           String @id
+  userId       String
+  user         User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  publicKey    Bytes
+  counter      Int
+}
+
+model PasskeyChallenge {
+  challenge String   @id
+  expiresAt DateTime
+}
+
+model ApiKey {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  keyHash   String   @unique
+  createdAt DateTime @default(now())
+}

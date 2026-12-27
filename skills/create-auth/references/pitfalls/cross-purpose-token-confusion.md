@@ -32,8 +32,17 @@ Authenticated encryption proves *who sealed a blob*, never *what the blob is*. I
 - **Put the message type inside the authenticated data** as well (an AEAD associated-data label, or a signed `typ` field checked first), so a blob that somehow crosses keys still fails closed.
 - **A payload that asserts an identity must come from a party that proved it** — a provider callback, a token response, a signed assertion verified against that provider's keys. "It decrypted" is not that proof.
 
+## Signing oracle: never sign what the caller sent
+
+A signed cookie is read elsewhere as "this server issued this". An endpoint that copies a request parameter into one is a public signing service. better-auth GHSA-4wq4-2ppv-q3hg (critical, fixed 1.7.16): the native-app OAuth relay, which plants the `state` cookie in the system browser, signed any `state` it was given.
+
+- **Sign only values the server generated or finds live in its own store.** The relay looks the presented `state` up under the `oauth-state:` prefix first; no live record means no cookie. It redirects only to the authorization origin of a configured provider or the origin saved with that `state`, never to "any https URL".
+- **Cover the purpose in the MAC** — `HMAC(key, name + "=" + value)`, or one subkey per cookie — so a value signed for one cookie is invalid in another. Then parse the payload against the exact schema this handler expects: a valid signature says who wrote it, not what it is.
+- **This stops forgery, not login CSRF**: an attacker can present their own live `state`. Hand the result back to the native app through a one-time code bound to a verifier the app holds (PKCE-style).
+
 ## Checklist
 
 - List every place the server mints a secret and every place it redeems one. Each redeemer must be unable to resolve a secret minted by any other minter — by key prefix, `purpose` match, separate table, or separate subkey.
 - Grep for the global secret: each use should be a key-derivation call, not a direct encrypt/sign.
+- For every endpoint that sets a signed cookie, trace the signed value back to its source: generated here or found in your store, never copied from the request.
 - Add a test per pair that matters: an OAuth `state` presented to magic-link verify, reset-token verify, and passkey verify must each fail.

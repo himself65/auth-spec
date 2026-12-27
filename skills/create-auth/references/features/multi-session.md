@@ -4,13 +4,15 @@ Allow multiple concurrent sessions per user with session listing and selective r
 
 ## Schema Additions
 
-None — the core **Session** table already includes nullable `userAgent` and `ipAddress` columns, captured at session creation. They are what lets users identify their sessions (e.g., "Chrome on macOS"). If this project scaffolded its core auth before those columns existed, add them now as nullable strings and start populating them on sign-in/sign-up.
+None — the core **Session** table already includes nullable `userAgent` and `ipAddress` columns, captured when `completeSignIn` inserts the session. They are what lets users identify their sessions (e.g., "Chrome on macOS"). If this project scaffolded its core auth before those columns existed, add them now as nullable strings and start populating them there.
 
 ## Endpoints
 
+All three are session-only: an API key is refused with 403 (`references/features/api-key.md`).
+
 **GET /api/auth/sessions**
 - Requires valid session (Bearer token)
-- Return all active (non-expired) sessions for the current user
+- Return all active (non-expired) sessions for the current user; with Two-Factor installed only those with `twoFactorVerified = true`, since a pending challenge is not a signed-in device (the delete-all below still removes it)
 - Each session includes: `{ id, createdAt, expiresAt, userAgent, ipAddress, current }`
 - `current: true` for the session matching the request token
 - Do NOT return session tokens — only metadata
@@ -29,15 +31,16 @@ None — the core **Session** table already includes nullable `userAgent` and `i
 
 ## Implementation Rules
 
-- Store userAgent and ipAddress on session creation (from request headers)
+- Store `userAgent` (request header) and `ipAddress` on session creation. The address comes from the one configured `CLIENT_IP_HEADER`, else the socket — never the first `X-Forwarded-For` entry, which the client writes
 - Never expose session tokens in the list endpoint — only IDs and metadata
 - The "current" flag is determined by comparing session IDs, not tokens
 - When deleting a single session, verify ownership (userId matches)
 - The "delete all" endpoint preserves the current session for safety
 - Session listing should only return non-expired sessions
 - Order sessions by createdAt descending (most recent first)
-- Implement "delete all" as one set-based delete keyed on userId and excluding the current session id (`DELETE FROM session WHERE user_id = $1 AND id <> $2`), not a loop over the listing results — a listing that comes back short (a bad row, pagination, a stale cache) would leave sessions alive while the response still reports `{ revoked: n }`
-- If sessions are also cached or mirrored outside the session table, revoke from every store and report success only once all of them succeeded — a failed read of one store must not skip the delete against the other
+- Implement "delete all" as one set-based delete keyed on userId and excluding the current session id (`DELETE FROM session WHERE user_id = $1 AND id <> $2`), not a loop over the listing results — a listing that comes back short (a bad row, pagination, a stale cache) would leave sessions alive while the response still reports `{ revoked: n }`. `$2` must never be NULL: `id <> NULL` is never true, so the statement deletes nothing and raises no error. To revoke every session run it without that condition; see `revokeAllSessions` in `skills/security-best-practice/rules/session-security.md`
+- The write decides the response: take `n` from the statement's row count, and answer a store error with a 5xx, never `{ revoked: 0 }` or a swallowed 200 — telling a user a stolen session is dead while it still works is worse than an error
+- If sessions are also cached or mirrored outside the session table, revoke from every store and report success only once all of them succeeded — a failed read of one store must not skip the delete against the other. If a KV store is read *without* the session table, deleting the listed tokens is not enough: use the revoke-all rule in `references/features/kv-cache.md`
 
 ## Best Practices (Industry Consensus)
 

@@ -1,9 +1,26 @@
 # Reference: FastAPI + SQLAlchemy + PostgreSQL
 # This shows the complete auth implementation pattern for Python/FastAPI.
+# Packages: fastapi, uvicorn, sqlalchemy[asyncio], asyncpg, bcrypt
+
+# --- db.py ---
+import os
+from collections.abc import AsyncIterator
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+# hide_parameters: a SQLAlchemy error otherwise prints the bound values, which here are
+# password hashes and session tokens, into whatever log catches the traceback
+engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    async with SessionLocal() as db:
+        yield db
+
 
 # --- models.py ---
 import uuid
-from datetime import datetime
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -13,16 +30,23 @@ class Base(DeclarativeBase):
     pass
 
 
+# Every datetime column is timezone-aware. A plain DateTime is a zone-less TIMESTAMP: asyncpg
+# refuses the aware values this code writes, psycopg hands back naive ones that cannot be
+# compared with datetime.now(timezone.utc).
 class User(Base):
     __tablename__ = "users"
+    # Named, because sign-up has to tell this violation from every other one
+    __table_args__ = (UniqueConstraint("email", name="users_email_key"),)
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    email = Column(String, unique=True, nullable=False)
+    email = Column(String, nullable=False)
     name = Column(String, nullable=True)
     image = Column(String, nullable=True)
     email_verified = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
     accounts = relationship("Account", back_populates="user")
     sessions = relationship("Session", back_populates="user")
@@ -35,10 +59,13 @@ class Session(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id = Column(String, ForeignKey("users.id"), nullable=False)
     token = Column(String, unique=True, nullable=False)
-    expires_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
     ip_address = Column(String, nullable=True)
     user_agent = Column(String, nullable=True)
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    # When the user last proved who they are. "Recent sign-in" checks read this column, never
+    # created_at; code that rotates a session token copies it over unchanged.
+    authenticated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     user = relationship("User", back_populates="sessions")
 
@@ -52,8 +79,10 @@ class Account(Base):
     provider_id = Column(String, nullable=False)
     account_id = Column(String, nullable=False)
     password_hash = Column(String, nullable=True)
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
     user = relationship("User", back_populates="accounts")
 
@@ -71,20 +100,25 @@ class VerificationToken(Base):
     email = Column(String, nullable=False)
     # SHA-256 of the raw token; the raw value exists only inside the emailed link
     token_hash = Column(String, unique=True, nullable=False)
-    expires_at = Column(DateTime, nullable=False)
-    consumed_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     user = relationship("User", back_populates="verification_tokens")
 
 
 # --- schemas.py ---
+from datetime import datetime
+from typing import Literal
+
 from pydantic import BaseModel
 
 
 # Plain str on purpose: the email is canonicalized and validated by normalize_email /
 # is_valid_email in routes.py, never by a schema validator (EmailStr) that would run on
-# the raw input first — validate-before-canonicalize is CWE-180.
+# the raw input first — validate-before-canonicalize is CWE-180. Pydantic does not coerce to
+# str, so a missing or non-string field is a 422 before any lookup, alike for known and
+# unknown accounts.
 class SignUpRequest(BaseModel):
     email: str
     password: str
@@ -102,6 +136,10 @@ class UserResponse(BaseModel):
     name: str | None
 
     model_config = {"from_attributes": True}
+
+
+class SignUpResponse(BaseModel):
+    status: Literal["check_email"] = "check_email"
 
 
 class AuthResponse(BaseModel):
@@ -135,23 +173,126 @@ class StatusResponse(BaseModel):
     success: bool
 
 
+# --- mailer.py ---
+import logging
+from collections.abc import Awaitable, Callable
+
+logger = logging.getLogger("auth.mail")
+
+# Absolute base URL for the links we email. Configure it — never derive it from the
+# request host, which the caller controls.
+APP_BASE_URL = "https://example.com"
+
+# This reference ships no mail transport: assign a real one here (SES, Postmark, SMTP), an
+# async callable taking (to, subject, text). Until you do, nothing is delivered, nobody can
+# confirm an address, and so nobody can sign in.
+mail_transport: Callable[[str, str, str], Awaitable[None]] | None = None
+
+
+def warn_if_mail_is_not_configured() -> None:
+    if mail_transport is None:
+        logger.warning("No mail transport configured: sign-ups cannot be confirmed")
+
+
+async def send_mail(to: str, subject: str, text: str) -> None:
+    # Runs in a BackgroundTasks job, after the response. A failure is logged and never
+    # reaches the caller: mail goes to some addresses only, so a 500 or a slow reply here
+    # would tell them apart. The text can hold a live token, so it is never logged.
+    if mail_transport is None:
+        return
+    try:
+        await mail_transport(to, subject, text)
+    except Exception:
+        logger.exception("Sending %r failed", subject)
+
+
+async def send_verification_link(email: str, purpose: str, token: str) -> None:
+    # The emailed link is the only place the raw token is allowed to exist; the database
+    # holds nothing but its SHA-256.
+    # Map purpose to a path explicitly rather than interpolating it — the reset page is
+    # /reset-password, not /password-reset, and the other reference implementations all
+    # mail that path.
+    if purpose == "password-reset":
+        await send_mail(
+            email,
+            "Reset your password",
+            f"Choose a new password: {APP_BASE_URL}/reset-password?token={token}",
+        )
+    else:
+        # The link activates the password chosen at sign-up, whoever chose it, so say so
+        await send_mail(
+            email,
+            "Confirm your email",
+            "Someone created an account with this address and a password. If that was you, "
+            f"confirm it: {APP_BASE_URL}/verify-email?token={token}\n"
+            "If it was not you, do not open the link.",
+        )
+
+
+async def send_existing_account_notice(email: str) -> None:
+    await send_mail(
+        email,
+        "You already have an account",
+        "Someone, perhaps you, tried to sign up with this address. It already has an "
+        f"account: sign in or reset your password at {APP_BASE_URL}/sign-in. "
+        "If this was not you, ignore this mail.",
+    )
+
+
+async def send_password_changed_notice(email: str) -> None:
+    await send_mail(
+        email,
+        "Your password was reset",
+        "Your password was reset and every device was signed out. If this was not you, "
+        f"reset it again at {APP_BASE_URL}/sign-in and secure this mailbox.",
+    )
+
+
 # --- routes.py ---
+import asyncio
 import hashlib
+import logging
+import os
 import re
 import secrets
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db import SessionLocal, get_db
+from mailer import (
+    send_existing_account_notice,
+    send_password_changed_notice,
+    send_verification_link,
+)
+from models import Account, Session, User, VerificationToken
+from schemas import (
+    AuthResponse,
+    PasswordResetConfirmRequest,
+    PasswordResetRequest,
+    SessionResponse,
+    SignInRequest,
+    SignUpRequest,
+    SignUpResponse,
+    StatusResponse,
+    UserResponse,
+    VerifyEmailConfirmRequest,
+    VerifyEmailSendRequest,
+)
+
+logger = logging.getLogger("auth")
 
 # This GET must never be disk-cached, or the browser keeps replaying "signed in" with a
 # stale profile after the session has expired server-side. Declared once and applied on
 # both the 200 and the 401 — a raised HTTPException builds its own response, so it needs
 # the header passed explicitly rather than inheriting the one set below.
 NO_STORE = {"Cache-Control": "no-store"}
-from sqlalchemy import delete, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/api/auth")
 
@@ -159,9 +300,16 @@ SESSION_DURATION = timedelta(days=7)
 VERIFY_EMAIL_DURATION = timedelta(hours=24)
 PASSWORD_RESET_DURATION = timedelta(minutes=30)
 
-# Absolute base URL for the links we email. Configure it — never derive it from the
-# request host, which the caller controls.
-APP_BASE_URL = "https://example.com"
+# The one header your proxy overwrites on every request (cf-connecting-ip, x-real-ip, ...).
+# Unset means the socket address. Never the first X-Forwarded-For entry: a proxy that
+# appends leaves it exactly as the client sent it.
+CLIENT_IP_HEADER = os.environ.get("CLIENT_IP_HEADER")
+
+
+def client_ip(request: Request) -> str | None:
+    if CLIENT_IP_HEADER:
+        return request.headers.get(CLIENT_IP_HEADER)
+    return request.client.host if request.client else None
 
 
 def hash_password(password: str) -> str:
@@ -169,7 +317,19 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+    # bcrypt reads 72 bytes and the library raises on more. No stored password is longer (see
+    # is_valid_password), so a longer one is wrong, but it must cost the same as any other.
+    raw = password.encode()
+    return bcrypt.checkpw(raw[:72], hashed.encode()) and len(raw) <= 72
+
+
+# Verified when there is no stored hash to check, so an unknown address costs the same as a
+# wrong password. Made at boot by the same function, so its cost cannot drift from real ones.
+DUMMY_HASH = hash_password(secrets.token_hex(32))
+
+
+def is_valid_password(password: str) -> bool:
+    return len(password) >= 8 and len(password.encode()) <= 72
 
 
 def hash_token(token: str) -> str:
@@ -200,57 +360,136 @@ def is_valid_email(email: str) -> bool:
     return len(email) <= 254 and _EMAIL_SHAPE.fullmatch(email) is not None
 
 
-def send_verification_link(email: str, purpose: str, token: str) -> None:
-    # This reference ships no mail transport: replace the body below with a real one
-    # (SES, Postmark, SMTP) — until you do, nothing is delivered and neither flow can
-    # complete. This is the only place the raw token is allowed to exist; the database
-    # holds nothing but its SHA-256, and the link must never be logged.
-    # Map purpose to a path explicitly rather than interpolating it — the reset page is
-    # /reset-password, not /password-reset, and the other reference implementations all
-    # mail that path.
-    path = "/reset-password" if purpose == "password-reset" else "/verify-email"
-    link = f"{APP_BASE_URL}{path}?token={token}"
-    _ = (email, link)  # hand these to the transport you wire in here
-
-
-async def issue_verification_token(
-    db: AsyncSession, user: User, purpose: str, duration: timedelta
-) -> None:
-    # One outstanding token per purpose — issuing a new one retires the old
-    await db.execute(
-        delete(VerificationToken).where(
-            VerificationToken.user_id == user.id,
-            VerificationToken.purpose == purpose,
-        )
+# IntegrityError alone proves nothing: it also covers NOT NULL and foreign-key failures. Read
+# the SQLSTATE and the constraint from the driver's own error, never from the message.
+def is_unique_violation(exc: IntegrityError, constraint: str) -> bool:
+    # SQLAlchemy wraps asyncpg's error and keeps the original as __cause__. With psycopg it
+    # is exc.orig itself, and the name is at .diag.constraint_name.
+    err = getattr(exc.orig, "__cause__", None)
+    return (
+        getattr(err, "sqlstate", None) == "23505"
+        and getattr(err, "constraint_name", None) == constraint
     )
+
+
+def new_verification_token(
+    user_id: str, email: str, purpose: str, duration: timedelta
+) -> tuple[str, VerificationToken]:
     raw = secrets.token_hex(32)
+    return raw, VerificationToken(
+        user_id=user_id,
+        purpose=purpose,
+        email=email,
+        token_hash=hash_token(raw),
+        expires_at=datetime.now(timezone.utc) + duration,
+    )
+
+
+async def mail_token_if_registered(email: str, purpose: str, duration: timedelta) -> None:
+    # A BackgroundTasks job: the lookup, the insert and the mail all happen after the
+    # response, so neither their time nor their failure can say whether the address has an
+    # account. The request's own db session is closed by then; open a new one.
+    try:
+        async with SessionLocal() as db:
+            result = await db.execute(select(User).where(User.email == email))
+            user = result.scalar_one_or_none()
+            if not user or (purpose == "verify-email" and user.email_verified):
+                return
+
+            # One outstanding token per purpose — issuing a new one retires the old
+            await db.execute(
+                delete(VerificationToken).where(
+                    VerificationToken.user_id == user.id,
+                    VerificationToken.purpose == purpose,
+                )
+            )
+            raw, verification = new_verification_token(user.id, user.email, purpose, duration)
+            db.add(verification)
+            await db.commit()
+    except Exception:
+        # Token not stored, so there is nothing to mail
+        logger.exception("Issuing a %s token failed", purpose)
+        return
+
+    await send_verification_link(user.email, purpose, raw)
+
+
+async def complete_sign_in(
+    db: AsyncSession,
+    request: Request,
+    user_id: str,
+    method: str,
+    verified_hash: str | None = None,
+) -> AuthResponse | None:
+    """The only place a Session is minted; every sign-in method added later ends here too.
+
+    Runs in the caller's transaction, which the caller commits before it answers. None means
+    refused: roll back and return the generic 401.
+    """
+    # Lock the user row, then the credential row: a password reset takes both in this order.
+    # Either it commits first and we see its result, or it waits for our commit and deletes
+    # the session we insert. Without the locks, a sign-in that read the old hash just before
+    # the reset would insert its session just after, and survive it.
+    result = await db.execute(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(read=True)
+        # Otherwise a User already loaded in this db session keeps its old attributes
+        .execution_options(populate_existing=True)
+    )
+    user = result.scalar_one_or_none()
+    # No ban flag in this build. When there is one, refuse a banned user here, for every method
+    if not user:
+        return None
+
+    if verified_hash is not None:
+        result = await db.execute(
+            select(Account.password_hash)
+            .where(Account.user_id == user_id, Account.provider_id == "credential")
+            .with_for_update(read=True)
+        )
+        if result.scalar_one_or_none() != verified_hash:
+            return None
+
+    # No second factor in this build. When there is one, and `method` does not already
+    # satisfy it, return a challenge here and mint nothing.
+
+    now = datetime.now(timezone.utc)
+    token = secrets.token_hex(32)
     db.add(
-        VerificationToken(
+        Session(
             user_id=user.id,
-            purpose=purpose,
-            email=user.email,
-            token_hash=hash_token(raw),
-            expires_at=datetime.now(timezone.utc) + duration,
+            token=token,
+            expires_at=now + SESSION_DURATION,
+            ip_address=client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            authenticated_at=now,
         )
     )
-    await db.commit()
-
-    send_verification_link(user.email, purpose, raw)
+    return AuthResponse(user=UserResponse.model_validate(user), token=token)
 
 
-@router.post("/sign-up", response_model=AuthResponse)
-async def sign_up(req: SignUpRequest, request: Request, db: AsyncSession = Depends(get_db)):
+# Rate limit this per IP and per address: it sends mail on demand. See the rate-limiting
+# feature.
+@router.post("/sign-up", response_model=SignUpResponse)
+async def sign_up(
+    req: SignUpRequest, background: BackgroundTasks, db: AsyncSession = Depends(get_db)
+):
     # Canonicalize email before validation and storage
     email = normalize_email(req.email)
 
-    if not is_valid_email(email) or len(req.password) < 8:
-        raise HTTPException(status_code=400, detail="Invalid email or password (min 8 chars)")
+    if not is_valid_email(email) or not is_valid_password(req.password):
+        raise HTTPException(
+            status_code=400, detail="Invalid email or password (min 8 chars, max 72 bytes)"
+        )
 
-    # Always hash password to prevent timing-based email enumeration
-    hashed = hash_password(req.password)
+    # Always hash password to prevent timing-based email enumeration. In a thread, as
+    # everywhere below: bcrypt would hold up the event loop, and every other request, for
+    # its full run.
+    hashed = await asyncio.to_thread(hash_password, req.password)
 
     # Generate the id up front — SQLAlchemy column defaults only fire at flush,
-    # and the account/session rows below need the value now
+    # and the rows below need the value now
     user = User(id=str(uuid.uuid4()), email=email, name=req.name)
     # For the credential provider, account_id is the new user's id
     account = Account(
@@ -259,48 +498,32 @@ async def sign_up(req: SignUpRequest, request: Request, db: AsyncSession = Depen
         account_id=user.id,
         password_hash=hashed,
     )
-    token = secrets.token_hex(32)
-    # request.client.host is the direct peer IP; use X-Forwarded-For only behind a trusted proxy
-    session = Session(
-        user_id=user.id,
-        token=token,
-        expires_at=datetime.now(timezone.utc) + SESSION_DURATION,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-    )
     # Nothing else in a password-only build ever sets email_verified, and a row that
     # never proves an identifier is reaped — so sign-up issues the confirmation token
-    # in the same write that creates the user
-    verification_token = secrets.token_hex(32)
-    verification = VerificationToken(
-        user_id=user.id,
-        purpose="verify-email",
-        email=email,
-        token_hash=hash_token(verification_token),
-        expires_at=datetime.now(timezone.utc) + VERIFY_EMAIL_DURATION,
+    # in the same transaction that creates the user
+    raw, verification = new_verification_token(
+        user.id, email, "verify-email", VERIFY_EMAIL_DURATION
     )
 
     try:
-        db.add_all([user, account, session, verification])
+        db.add_all([user, account, verification])
         await db.commit()
-        await db.refresh(user)
-    except Exception:
+    except IntegrityError as exc:
         await db.rollback()
-        # Unique constraint violation (duplicate email) — return fake success
-        # to prevent email enumeration. The dummy token won't resolve to a session.
-        return AuthResponse(
-            user=UserResponse(id=str(uuid.uuid4()), email=email, name=req.name),
-            token=secrets.token_hex(32),
-        )
+        # Only a taken email gets the reply below. Anything else is a real failure and must
+        # end as a 500: an outage reported as "check your email" creates nothing.
+        if not is_unique_violation(exc, "users_email_key"):
+            raise
+        # Tell the owner, or someone who forgot they have an account waits for a
+        # confirmation link that never comes
+        background.add_task(send_existing_account_notice, email)
+    else:
+        background.add_task(send_verification_link, email, "verify-email", raw)
 
-    # Send only after the row is committed, and only for a real sign-up — a duplicate
-    # email returns above without mailing the existing account's owner
-    send_verification_link(email, "verify-email", verification_token)
-
-    return AuthResponse(
-        user=UserResponse.model_validate(user),
-        token=token,
-    )
+    # Same bytes on both branches, and no token, id or session on either. A fake token for a
+    # taken address would give it away: one GET /session tells it from a real one. The user
+    # signs in after confirming.
+    return SignUpResponse()
 
 
 @router.post("/sign-in", response_model=AuthResponse)
@@ -308,48 +531,40 @@ async def sign_in(req: SignInRequest, request: Request, db: AsyncSession = Depen
     # Canonicalize email before lookup
     email = normalize_email(req.email)
 
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
     result = await db.execute(
-        select(Account).where(
-            Account.user_id == user.id,
-            Account.provider_id == "credential",
-        )
+        select(User.id, User.email_verified, Account.password_hash)
+        .join(Account, Account.user_id == User.id)
+        .where(User.email == email, Account.provider_id == "credential")
     )
-    account = result.scalar_one_or_none()
+    row = result.one_or_none()
+    stored_hash = row.password_hash if row else None
+    # Hold no transaction or pooled connection while bcrypt runs
+    await db.rollback()
 
-    if not account or not account.password_hash:
+    # Exactly one verification on every path, against the dummy when there is no hash
+    matches = await asyncio.to_thread(verify_password, req.password, stored_hash or DUMMY_HASH)
+
+    # One answer for every refusal. An unconfirmed address is refused like a wrong password,
+    # before any further work: a distinct reply would tell whoever just signed up with it
+    # whether that sign-up created the account. The sign-in page shows everyone a "resend
+    # confirmation" link instead (POST /verify-email/send).
+    if not row or not stored_hash or not matches or not row.email_verified:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    if not verify_password(req.password, account.password_hash):
+    auth = await complete_sign_in(db, request, row.id, "password", verified_hash=stored_hash)
+    if not auth:
+        await db.rollback()
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    token = secrets.token_hex(32)
-    # request.client.host is the direct peer IP; use X-Forwarded-For only behind a trusted proxy
-    session = Session(
-        user_id=user.id,
-        token=token,
-        expires_at=datetime.now(timezone.utc) + SESSION_DURATION,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-    )
-    db.add(session)
+    # Hand out the token only once its row is stored
     await db.commit()
-
-    return AuthResponse(
-        user=UserResponse.model_validate(user),
-        token=token,
-    )
+    return auth
 
 
 @router.get("/session", response_model=SessionResponse)
 async def get_session(
     response: Response,
-    authorization: str = Header(...),
+    authorization: str = Header(default=""),
     db: AsyncSession = Depends(get_db),
 ):
     response.headers.update(NO_STORE)
@@ -373,34 +588,30 @@ async def get_session(
     )
 
 
-@router.post("/sign-out")
+@router.post("/sign-out", response_model=StatusResponse)
 async def sign_out(
     authorization: str = Header(default=""),
     db: AsyncSession = Depends(get_db),
 ):
     token = authorization.removeprefix("Bearer ").strip()
     if token:
-        result = await db.execute(select(Session).where(Session.token == token))
-        session = result.scalar_one_or_none()
-        if session:
-            await db.delete(session)
-            await db.commit()
+        # No row is fine, the session is already gone. A database error must stay a 500:
+        # "signed out" about a session that still works is worse than an error.
+        await db.execute(delete(Session).where(Session.token == token))
+        await db.commit()
 
-    return {"success": True}
+    return StatusResponse(success=True)
 
 
+# Rate limit this per address and per IP (3/hour is reasonable) — it sends mail on demand.
+# See the rate-limiting feature.
 @router.post("/verify-email/send", response_model=StatusResponse)
-async def send_verify_email(req: VerifyEmailSendRequest, db: AsyncSession = Depends(get_db)):
+async def send_verify_email(req: VerifyEmailSendRequest, background: BackgroundTasks):
     # Canonicalize email before lookup
     email = normalize_email(req.email)
-
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-
-    # Rate limit this per address and per IP (3/hour is reasonable) — it sends mail
-    # on demand. See the rate-limiting feature.
-    if user:
-        await issue_verification_token(db, user, "verify-email", VERIFY_EMAIL_DURATION)
+    background.add_task(
+        mail_token_if_registered, email, "verify-email", VERIFY_EMAIL_DURATION
+    )
 
     # Same 200 whether or not the address has an account
     return StatusResponse(success=True)
@@ -463,18 +674,14 @@ async def confirm_verify_email(req: VerifyEmailConfirmRequest, db: AsyncSession 
     return StatusResponse(success=True)
 
 
+# Rate limit as above.
 @router.post("/password-reset/request", response_model=StatusResponse)
-async def request_password_reset(req: PasswordResetRequest, db: AsyncSession = Depends(get_db)):
+async def request_password_reset(req: PasswordResetRequest, background: BackgroundTasks):
     # Canonicalize email before lookup
     email = normalize_email(req.email)
-
-    result = await db.execute(select(User).where(User.email == email))
-    user = result.scalar_one_or_none()
-
-    # Rate limit this per address and per IP (3/hour is reasonable) — it sends mail
-    # on demand. See the rate-limiting feature.
-    if user:
-        await issue_verification_token(db, user, "password-reset", PASSWORD_RESET_DURATION)
+    background.add_task(
+        mail_token_if_registered, email, "password-reset", PASSWORD_RESET_DURATION
+    )
 
     # Same 200 whether or not the address has an account
     return StatusResponse(success=True)
@@ -482,30 +689,42 @@ async def request_password_reset(req: PasswordResetRequest, db: AsyncSession = D
 
 @router.post("/password-reset/confirm", response_model=StatusResponse)
 async def confirm_password_reset(
-    req: PasswordResetConfirmRequest, db: AsyncSession = Depends(get_db)
+    req: PasswordResetConfirmRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
 ):
-    # Validate and hash the new password before touching the token — a rejected
-    # password must not burn the link, and nothing fallible may sit between the
-    # consume and the write that follows it
-    if len(req.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    # Everything that can reject comes before the consume — a rejected password must not
+    # burn the link
+    if not is_valid_password(req.password):
+        raise HTTPException(
+            status_code=400, detail="Password must be at least 8 characters, at most 72 bytes"
+        )
 
-    hashed = hash_password(req.password)
-
-    now = datetime.now(timezone.utc)
-    token_hash = hash_token(req.token)
-
+    # Read only: turn a junk token away before paying for a hash. Safe because the token is
+    # 256 random bits; a 6-digit code would have to reserve an attempt here instead.
     result = await db.execute(
-        select(VerificationToken).where(
-            VerificationToken.token_hash == token_hash,
+        select(
+            VerificationToken.id, VerificationToken.user_id, VerificationToken.email
+        ).where(
+            VerificationToken.token_hash == hash_token(req.token),
             VerificationToken.purpose == "password-reset",
+            VerificationToken.consumed_at.is_(None),
+            VerificationToken.expires_at > datetime.now(timezone.utc),
         )
     )
-    verification = result.scalar_one_or_none()
+    verification = result.one_or_none()
+    await db.rollback()
 
     if not verification:
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
+    # A breached-password check, if you add one, goes here
+    hashed = await asyncio.to_thread(hash_password, req.password)
+
+    # From here to the last commit is one transaction. An error rolls all of it back: old
+    # password, old sessions, link still usable — never a new password with the attacker's
+    # session still alive.
+    now = datetime.now(timezone.utc)
     consumed = await db.execute(
         update(VerificationToken)
         .where(
@@ -551,8 +770,11 @@ async def confirm_password_reset(
     else:
         # Nothing flipped, which is one of three outcomes: the row is already
         # verified (rotate its password in place), or it is gone, or it now holds a
-        # different address and the proof says nothing about it
-        result = await db.execute(select(User).where(User.id == verification.user_id))
+        # different address and the proof says nothing about it. Lock the row, as the flip
+        # above does: complete_sign_in waits for this lock.
+        result = await db.execute(
+            select(User).where(User.id == verification.user_id).with_for_update()
+        )
         user = result.scalar_one_or_none()
 
         if not user or user.email != verification.email:
@@ -581,10 +803,49 @@ async def confirm_password_reset(
                 )
             )
 
+    # Send the credential write before the delete: it is what a sign-in in progress blocks on
+    await db.flush()
+
     # A reset is the remedy for a compromised account: revoke every session so the
-    # attacker's does not survive it, and mint none — require a fresh sign-in
+    # attacker's does not survive it, and mint none — require a fresh sign-in. Links still
+    # unspent go too, and so does anything a feature adds that lets someone back in without
+    # the new password (trusted devices, refresh tokens, pending 2FA challenges).
     await db.execute(delete(Session).where(Session.user_id == verification.user_id))
+    await db.execute(
+        delete(VerificationToken).where(
+            VerificationToken.user_id == verification.user_id,
+            VerificationToken.consumed_at.is_(None),
+        )
+    )
 
     await db.commit()
+    background.add_task(send_password_changed_notice, verification.email)
 
     return StatusResponse(success=True)
+
+
+# --- main.py ---
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from mailer import warn_if_mail_is_not_configured
+from routes import router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    warn_if_mail_is_not_configured()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(router)
+
+
+# Clients parse every reply as JSON. The server still logs the exception.
+@app.exception_handler(Exception)
+async def internal_error(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse({"detail": "Internal server error"}, status_code=500)
