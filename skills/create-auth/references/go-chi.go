@@ -44,10 +44,13 @@ type User struct {
 // AuthenticatedAt is when the user last proved who they are, and the only column a
 // freshness check ("sudo mode") may read. Rotating a session copies it unchanged; if
 // freshness came from CreatedAt, any rotation would make a stolen old session fresh.
+//
+// Session rows are unique on token_hash, the SHA-256 of the raw token. The raw token exists
+// only in the sign-in response, so a leaked database holds no usable session.
 type Session struct {
 	ID              string    `json:"id"`
 	UserID          string    `json:"user_id"`
-	Token           string    `json:"token"`
+	TokenHash       string    `json:"-"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	IPAddress       *string   `json:"ip_address,omitempty"`
 	UserAgent       *string   `json:"user_agent,omitempty"`
@@ -164,6 +167,7 @@ func NewAuthHandler(db *sql.DB, cfg Config) (*AuthHandler, error) {
 
 func (h *AuthHandler) Routes() chi.Router {
 	r := chi.NewRouter()
+	r.Use(noStore)
 	r.Post("/sign-up", h.SignUp)
 	r.Post("/sign-in", h.SignIn)
 	r.Get("/session", h.GetSession)
@@ -175,14 +179,25 @@ func (h *AuthHandler) Routes() chi.Router {
 	return r
 }
 
+// noStore covers every auth response, errors included, so no handler can forget it. Without
+// it the browser disk-caches GET /session and keeps replaying "signed in" with a stale
+// profile after the session has expired.
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func generateToken() string {
 	b := make([]byte, 32)
 	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
-// hashToken produces the only form of a verification token that ever reaches the
-// database. Lookups go by this hash; the raw token lives in the emailed link.
+// hashToken produces the only form of a session or verification token that ever reaches
+// the database. Lookups go by this hash; the raw token lives with the client or in the
+// emailed link.
 func hashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
@@ -299,7 +314,23 @@ func issueVerificationToken(ctx context.Context, db execer, userID, purpose, ema
 	return raw, nil
 }
 
-// tokenLink builds the emailed link, the only place a raw token ever goes. Never log it.
+// lockTokenOwner locks the user row a verification token belongs to, and returns
+// sql.ErrNoRows for an unknown token. Call it first in any transaction that spends a token:
+// every transaction here locks the user row before that user's other rows. If a confirmation
+// took its token first, a reset that holds the user and deletes that token would deadlock
+// with it. NO KEY: a plain FOR UPDATE also blocks the foreign-key check of every insert that
+// references the user.
+func lockTokenOwner(ctx context.Context, tx *sql.Tx, tokenHash string) error {
+	var userID string
+	return tx.QueryRowContext(ctx,
+		`SELECT id FROM users
+		 WHERE id = (SELECT user_id FROM verification_tokens WHERE token_hash = $1)
+		 FOR NO KEY UPDATE`, tokenHash,
+	).Scan(&userID)
+}
+
+// tokenLink builds the emailed link, the only place a raw verification token ever goes.
+// Never log it.
 func (h *AuthHandler) tokenLink(path, rawToken string) string {
 	return strings.TrimRight(h.cfg.BaseURL, "/") + path + "?token=" + url.QueryEscape(rawToken)
 }
@@ -364,13 +395,14 @@ const (
 	passwordResetTokenDuration = 30 * time.Minute
 )
 
-// createSession inserts the row. Only completeSignIn may call it.
+// createSession inserts the row and returns the raw token, of which the row holds only the
+// hash. Only completeSignIn may call it.
 func (h *AuthHandler) createSession(r *http.Request, tx *sql.Tx, userID string) (string, error) {
 	token := generateToken()
 	now := time.Now()
 	_, err := tx.ExecContext(r.Context(),
-		"INSERT INTO sessions (id, user_id, token, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
-		uuid.New().String(), userID, token, now.Add(sessionDuration), h.clientIP(r), r.UserAgent(), now,
+		"INSERT INTO sessions (id, user_id, token_hash, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+		uuid.New().String(), userID, hashToken(token), now.Add(sessionDuration), h.clientIP(r), r.UserAgent(), now,
 	)
 	return token, err
 }
@@ -405,14 +437,15 @@ func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHa
 	if err != nil {
 		return User{}, "", err
 	}
-	// This core build has no ban flag; refuse a banned user here (and in GetSession).
+	// This core build has no ban flag. If you add one, refuse a banned user here, and in
+	// GetSession too: it must answer 401 for a session the ban failed to delete.
 
 	if method == methodPassword {
 		// The hash was read before a slow verification, and a password reset may have
 		// committed since; its DELETE FROM sessions cannot remove a session that does not
-		// exist yet. So require the same hash again, under a lock. The reset writes this
-		// row before it deletes sessions: either its write is visible here, or it waits
-		// for us and then deletes the session we are about to insert.
+		// exist yet. So require the same hash again, under a lock. The reset locks the user
+		// row first, as we did: either it committed before us and its new hash is visible
+		// here, or it waits for us and then deletes the session we are about to insert.
 		var unchanged bool
 		err := tx.QueryRowContext(r.Context(),
 			`SELECT password_hash = $2 FROM accounts
@@ -529,10 +562,11 @@ func (h *AuthHandler) createUser(ctx context.Context, req SignUpRequest, passwor
 }
 
 func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
-	// Decoding into string fields rejects a non-string password here, before the lookup,
-	// so a malformed body fails the same way for known and unknown addresses.
+	// Decoding into string fields rejects a non-string password here, and a missing one
+	// decodes to "". Both fail before the lookup, so a malformed body gets the same answer
+	// for known and unknown addresses.
 	var req SignInRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -586,10 +620,6 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) GetSession(w http.ResponseWriter, r *http.Request) {
-	// Set once, before any branch: this GET must never be disk-cached, or the browser
-	// keeps replaying "signed in" with a stale profile after the session has expired.
-	w.Header().Set("Cache-Control", "no-store")
-
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -601,7 +631,7 @@ func (h *AuthHandler) GetSession(w http.ResponseWriter, r *http.Request) {
 	err := h.db.QueryRowContext(r.Context(),
 		`SELECT u.id, u.email, u.name, u.image, u.email_verified, u.created_at, u.updated_at, s.expires_at
 		 FROM sessions s JOIN users u ON u.id = s.user_id
-		 WHERE s.token = $1`, token,
+		 WHERE s.token_hash = $1`, hashToken(token),
 	).Scan(&user.ID, &user.Email, &user.Name, &user.Image, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt, &expiresAt)
 	// A store error is not "signed out": a client told 401 throws away a live token.
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -622,7 +652,7 @@ func (h *AuthHandler) SignOut(w http.ResponseWriter, r *http.Request) {
 	if token != "" {
 		// Zero rows is success: the session is already gone. An error is not, because the
 		// session is still live; say so and let the client keep its token and retry.
-		if _, err := h.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token = $1", token); err != nil {
+		if _, err := h.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token_hash = $1", hashToken(token)); err != nil {
 			serverError(w, "sign-out: delete session", err)
 			return
 		}
@@ -693,13 +723,17 @@ func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request)
 	// never find-then-update. RETURNING hands back the row only to the request
 	// that won the write. purpose is matched here so a password-reset link can
 	// never be redeemed as an email confirmation.
+	tokenHash := hashToken(req.Token)
 	var userID, email string
-	err = tx.QueryRowContext(r.Context(),
-		`UPDATE verification_tokens SET consumed_at = now()
-		 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
-		 RETURNING user_id, email`,
-		hashToken(req.Token), purposeVerifyEmail,
-	).Scan(&userID, &email)
+	err = lockTokenOwner(r.Context(), tx, tokenHash)
+	if err == nil {
+		err = tx.QueryRowContext(r.Context(),
+			`UPDATE verification_tokens SET consumed_at = now()
+			 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
+			 RETURNING user_id, email`,
+			tokenHash, purposeVerifyEmail,
+		).Scan(&userID, &email)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusBadRequest, "invalid or expired token")
 		return
@@ -852,15 +886,21 @@ func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash
 	}
 	defer tx.Rollback()
 
-	// Consume atomically, with purpose matched so a confirm-your-email link
-	// cannot be spent here.
+	// The user row first: completeSignIn locks it for every method, so a sign-in in flight
+	// has either stored its session, which is deleted below, or waits and then re-checks.
+	//
+	// Then consume atomically, with purpose matched so a confirm-your-email link cannot be
+	// spent here.
 	var userID, email string
-	err = tx.QueryRowContext(ctx,
-		`UPDATE verification_tokens SET consumed_at = now()
-		 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
-		 RETURNING user_id, email`,
-		tokenHash, purposePasswordReset,
-	).Scan(&userID, &email)
+	err = lockTokenOwner(ctx, tx, tokenHash)
+	if err == nil {
+		err = tx.QueryRowContext(ctx,
+			`UPDATE verification_tokens SET consumed_at = now()
+			 WHERE token_hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
+			 RETURNING user_id, email`,
+			tokenHash, purposePasswordReset,
+		).Scan(&userID, &email)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errProofRefused
 	}
@@ -915,8 +955,7 @@ func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash
 	}
 
 	// The insert half covers the row stripped above and a verified row that holds no
-	// credential account (passkey-only, OAuth-only). This write must come before the
-	// session delete: it is the row an in-flight sign-in re-reads under a lock.
+	// credential account (passkey-only, OAuth-only).
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO accounts (id, user_id, provider_id, account_id, password_hash, created_at, updated_at)
 		 VALUES ($1, $2, 'credential', $2, $3, $4, $4)

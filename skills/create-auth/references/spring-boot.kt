@@ -11,9 +11,15 @@
 // The kotlin("plugin.spring") plugin opens @RestController classes so the @Transactional
 // handlers below can be proxied.
 
+// --- application.properties ---
+// Without this line a PostgreSQL error quotes the whole row ("Failing row contains ..."), and
+// Hibernate logs it: password hashes, token hashes and addresses in the log.
+// spring.datasource.hikari.data-source-properties.logServerErrorDetail=false
+
 package com.example.auth
 
 import jakarta.persistence.*
+import jakarta.servlet.Filter
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.hibernate.exception.ConstraintViolationException
@@ -21,6 +27,9 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
+import org.springframework.boot.web.servlet.FilterRegistrationBean
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
 import org.springframework.core.task.TaskExecutor
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.data.jpa.repository.JpaRepository
@@ -44,7 +53,8 @@ import java.util.*
 
 // --- entities ---
 // Every Instant column is `timestamptz`, which is what Hibernate maps Instant to. Keep that in
-// a hand-written migration: a zone-less TIMESTAMP is no longer an instant.
+// a hand-written migration: a zone-less TIMESTAMP is no longer an instant. The migration also
+// makes every user_id a foreign key to users(id), which these plain columns do not declare.
 
 @Entity
 // Named, because sign-up has to tell this violation from every other one
@@ -64,7 +74,9 @@ data class User(
 data class Session(
     @Id val id: String = UUID.randomUUID().toString(),
     @Column(name = "user_id", nullable = false) val userId: String = "",
-    @Column(unique = true, nullable = false) val token: String = "",
+    // SHA-256 of the raw token, so a leaked database holds no usable session. The raw value
+    // exists only in the sign-in response.
+    @Column(name = "token_hash", unique = true, nullable = false) val tokenHash: String = "",
     @Column(name = "ip_address") val ipAddress: String? = null,
     @Column(name = "user_agent") val userAgent: String? = null,
     @Column(name = "expires_at", nullable = false) val expiresAt: Instant = Instant.now(),
@@ -134,8 +146,10 @@ interface UserRepository : JpaRepository<User, String> {
     @Query("select id, email, name from users where id = :id for share", nativeQuery = true)
     fun lockForShare(@Param("id") id: String): LockedUser?
 
-    // For revoking sessions; call inside a transaction
-    @Query("select id, email, name from users where id = :id for update", nativeQuery = true)
+    // For revoking sessions; call inside a transaction, before any other lock. NO KEY: it stops
+    // lockForShare, but not the foreign-key check of an insert that points at this user, which a
+    // plain FOR UPDATE could deadlock with.
+    @Query("select id, email, name from users where id = :id for no key update", nativeQuery = true)
     fun lockForUpdate(@Param("id") id: String): LockedUser?
 
     // Records a proof and authorizes nothing, so the guard names the address the token
@@ -160,16 +174,16 @@ interface UserRepository : JpaRepository<User, String> {
 // own and throws without one; it also loads the rows first and then deletes them one by one, so
 // of two simultaneous sign-outs the second fails because its row is gone.
 interface SessionRepository : JpaRepository<Session, String> {
-    fun findByToken(token: String): Session?
+    fun findByTokenHash(tokenHash: String): Session?
 
     @Modifying
     @Transactional
-    @Query("delete from Session s where s.token = :token")
-    fun deleteByToken(@Param("token") token: String): Int
+    @Query("delete from Session s where s.tokenHash = :tokenHash")
+    fun deleteByTokenHash(@Param("tokenHash") tokenHash: String): Int
 
-    // flushAutomatically: the credential written just before must reach the database first. It
-    // is the row a sign-in in progress blocks on; Hibernate would otherwise write it at commit,
-    // after this delete.
+    // flushAutomatically: credential first, sessions last is the order every transaction that
+    // revokes sessions keeps. Hibernate would otherwise write the credential at commit, after
+    // this delete.
     @Modifying(flushAutomatically = true)
     @Transactional
     @Query("delete from Session s where s.userId = :userId")
@@ -238,6 +252,20 @@ interface Mailer {
     fun send(to: String, subject: String, text: String)
 }
 
+// --- response headers ---
+
+// The one place that sets no-store: auth replies hold tokens, and a cached GET /session would
+// replay "signed in" after the session has expired. A filter, so that the header is on the
+// response before anything can fail, and stays there when Spring writes the error body.
+@Configuration
+class AuthResponseHeaders {
+    @Bean
+    fun authNoStore() = FilterRegistrationBean(Filter { request, response, chain ->
+        (response as HttpServletResponse).setHeader("Cache-Control", "no-store")
+        chain.doFilter(request, response)
+    }).apply { addUrlPatterns("/api/auth/*") }
+}
+
 // --- controller ---
 
 @RestController
@@ -277,9 +305,7 @@ class AuthController(
         if (mailer == null) log.warn("No Mailer bean configured: sign-ups cannot be confirmed")
     }
 
-    private fun generateToken(): String = UUID.randomUUID().toString() + UUID.randomUUID().toString()
-
-    private fun generateVerificationToken(): String {
+    private fun generateToken(): String {
         val bytes = ByteArray(32)
         random.nextBytes(bytes)
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
@@ -333,7 +359,7 @@ class AuthController(
     private fun newVerificationToken(
         userId: String, email: String, purpose: String, ttl: Duration,
     ): Pair<String, VerificationToken> {
-        val raw = generateVerificationToken()
+        val raw = generateToken()
         return raw to VerificationToken(
             userId = userId,
             purpose = purpose,
@@ -391,12 +417,13 @@ class AuthController(
         request: HttpServletRequest,
         verifiedHash: String? = null,
     ): AuthResponse? {
-        // Lock the user row, then the credential row: a password reset takes both in this order.
-        // Either it commits first and we see its result, or it waits for our commit and deletes
+        // Lock the user row, then the credential row. A password reset takes the user row first too:
+        // either it commits first and we see its result, or it waits for our commit and deletes
         // the session we insert. Without the locks, a sign-in that read the old hash just before
         // the reset would insert its session just after, and survive it.
         // No ban flag in this build. When there is one, add it to LockedUser and refuse a banned
-        // user here, for every method.
+        // user here, for every method, and in GET /session too, so a session the ban failed to
+        // delete dies on its next request.
         val user = userRepo.lockForShare(userId) ?: return null
 
         if (verifiedHash != null && accountRepo.lockPasswordHash(userId) != verifiedHash) return null
@@ -408,7 +435,7 @@ class AuthController(
         val token = generateToken()
         sessionRepo.save(Session(
             userId = user.id,
-            token = token,
+            tokenHash = hashToken(token),
             ipAddress = clientIp(request),
             userAgent = request.getHeader("User-Agent"),
             expiresAt = now.plus(sessionDuration, ChronoUnit.DAYS),
@@ -501,27 +528,20 @@ class AuthController(
     }
 
     @GetMapping("/session")
-    fun getSession(
-        @RequestHeader("Authorization", required = false) auth: String?,
-        response: HttpServletResponse,
-    ): SessionResponse {
-        // Set once on the servlet response, before any branch, so it survives the
-        // thrown 401 as well: this GET must never be disk-cached, or the browser keeps
-        // replaying "signed in" with a stale profile after the session has expired.
-        response.setHeader("Cache-Control", "no-store")
-
+    fun getSession(@RequestHeader("Authorization", required = false) auth: String?): SessionResponse {
         val token = auth?.removePrefix("Bearer ")?.trim()
         if (token.isNullOrBlank()) {
             throw ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized")
         }
 
-        val session = sessionRepo.findByToken(token)
+        val session = sessionRepo.findByTokenHash(hashToken(token))
             ?: throw ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized")
 
         if (session.expiresAt.isBefore(Instant.now())) {
             throw ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized")
         }
 
+        // Deleted since. A banned user is refused here too, once there is a ban flag
         val user = userRepo.findById(session.userId).orElseThrow {
             ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized")
         }
@@ -533,14 +553,14 @@ class AuthController(
     }
 
     @PostMapping("/sign-out")
-    fun signOut(@RequestHeader("Authorization", required = false) auth: String?): Map<String, Boolean> {
+    fun signOut(@RequestHeader("Authorization", required = false) auth: String?): StatusResponse {
         val token = auth?.removePrefix("Bearer ")?.trim()
         if (!token.isNullOrBlank()) {
             // Zero rows is fine, the session is already gone. A database error must stay a 500:
             // "signed out" about a session that still works is worse than an error.
-            sessionRepo.deleteByToken(token)
+            sessionRepo.deleteByTokenHash(hashToken(token))
         }
-        return mapOf("success" to true)
+        return StatusResponse(true)
     }
 
     // Rate limit this per address and per IP (3 per hour is reasonable) — it sends mail on demand
@@ -559,8 +579,6 @@ class AuthController(
     // attacker unlimited retries. Genuine 500-class failures still roll back.
     @Transactional(noRollbackFor = [ResponseStatusException::class])
     fun confirmVerifyEmail(@RequestBody req: VerifyEmailConfirmRequest): StatusResponse {
-        val now = Instant.now()
-
         // Look up by hash — the raw token was never stored — and require the purpose,
         // so a password-reset link cannot be redeemed as an email confirmation
         val token = tokenRepo.findByTokenHash(hashToken(req.token))
@@ -568,7 +586,12 @@ class AuthController(
             throw invalidToken()
         }
 
+        // User row first, then the token, as in a password reset. The other way round, a reset of
+        // the same account deadlocks with this: each holds the row the other one needs next.
+        userRepo.lockForUpdate(token.userId)
+
         // The read above is for data only; this write is the gate
+        val now = Instant.now()
         if (tokenRepo.consume(token.id, now) != 1) {
             throw invalidToken()
         }
@@ -630,10 +653,15 @@ class AuthController(
     }
 
     private fun resetPassword(token: VerificationToken, passwordHash: String?): Boolean {
-        val now = Instant.now()
+        // The user row comes first, because it is the one row completeSignIn locks for every method
+        val user = userRepo.lockForUpdate(token.userId)
 
         // The read before was for data only; this write is the gate
+        val now = Instant.now()
         if (tokenRepo.consume(token.id, now) != 1) return false
+
+        // The user is gone, or now holds a different address and the proof says nothing about it
+        if (user == null || user.email != token.email) return false
 
         if (userRepo.claimUnverified(token.userId, token.email, now) == 1) {
             // The row had never proved control of its address, so everything it carries is
@@ -647,13 +675,8 @@ class AuthController(
                 passwordHash = passwordHash,
             ))
         } else {
-            // Nothing flipped, which is three different outcomes: the row is already
-            // verified — its credentials belong to the owner who proved it, so update in
-            // place — or it is gone, or it now holds a different address. Lock it, as the flip
-            // above does: completeSignIn waits for this lock.
-            val user = userRepo.lockForUpdate(token.userId)
-            if (user == null || user.email != token.email) return false
-
+            // Already verified: its credentials belong to the owner who proved it, so update in
+            // place
             val account = accountRepo.findByUserIdAndProviderId(user.id, "credential")
             if (account != null) {
                 accountRepo.save(account.copy(passwordHash = passwordHash, updatedAt = now))

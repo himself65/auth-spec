@@ -217,7 +217,7 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 - Read session token from Authorization header (Bearer) or cookie
 - Look up the session by the SHA-256 of the token, verify not expired, and verify the user is still active (not banned, disabled or deleted), so a missed revocation dies on its next request. With Two-Factor installed, a row with `twoFactorVerified = false` is a pending challenge, not a session: 401 here and `null` in the auth helper
 - Return user info if valid, 401 if not, and 500 on a store error — the client drops its token on a 401
-- Set `Cache-Control: no-store` once at the top of the handler — not at each `return`, and on the 401 as well as the 200. Otherwise the browser disk-caches this GET and keeps replaying "signed in" with the cached profile after the session has expired server-side.
+- Set `Cache-Control: no-store` on every auth response, errors included, in one place (router middleware or a shared wrapper), not at each `return`. Without it the browser disk-caches this GET and keeps replaying "signed in" with the cached profile after the session has expired server-side.
 
 **POST /api/auth/sign-out**
 
@@ -244,7 +244,7 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 - Body: `{ token }`
 - Hash the presented token, look up by `tokenHash`, and require `purpose = "verify-email"`, unexpired and unconsumed
 - **Consume atomically** — one conditional write gated on `consumedAt IS NULL`, affected-rows checked (see `references/pitfalls/single-use-token-race.md`)
-- Flip `emailVerified` with a conditional write naming the token's `email`: `UPDATE users SET email_verified = true WHERE id = $1 AND email = $2`. Bind the address, and keep the flag itself **out** of this guard — this write records a proof and authorizes nothing destructive (see `references/pitfalls/async-proof-value-binding.md`). Zero rows means the address changed after the link was issued: discard the proof. Both writes share one transaction: an error rolls the consume back and the link still works, while zero rows commits it
+- Flip `emailVerified` with a conditional write naming the token's `email`: `UPDATE users SET email_verified = true WHERE id = $1 AND email = $2`. Bind the address, and keep the flag itself **out** of this guard — this write records a proof and authorizes nothing destructive (see `references/pitfalls/async-proof-value-binding.md`). Zero rows means the address changed after the link was issued: discard the proof. Both writes share one transaction that locks the user row first, or this handler and a password reset deadlock: an error rolls the consume back and the link still works, while zero rows commits it
 - **Exempt from the credential strip.** This link was issued by the very sign-up that set the password, so it confirms that password rather than adopting a stranger's — unlike a magic link, which anyone may request for any address (see `references/pitfalls/pre-account-hijack-strip.md`). The residual risk is an owner who confirms a sign-up they never made, so the mail says what the link does: "someone created an account with this address and a password; if that was not you, do not open the link"
 - Return 200 and mint no session (generic error on an invalid, expired, consumed, or wrong-`purpose` token)
 

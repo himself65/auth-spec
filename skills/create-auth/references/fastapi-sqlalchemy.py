@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 # hide_parameters: a SQLAlchemy error otherwise prints the bound values, which here are
-# password hashes and session tokens, into whatever log catches the traceback
+# password and token hashes, into whatever log catches the traceback
 engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -17,6 +17,12 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 async def get_db() -> AsyncIterator[AsyncSession]:
     async with SessionLocal() as db:
         yield db
+
+
+# What a log may say about a store error: its name and SQLSTATE. The driver's own message is not
+# covered by hide_parameters and can quote the whole row ("Failing row contains ...").
+def describe_error(exc: Exception) -> str:
+    return f"{type(exc).__name__} {getattr(getattr(exc, 'orig', None), 'sqlstate', None)}"
 
 
 # --- models.py ---
@@ -58,7 +64,9 @@ class Session(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id = Column(String, ForeignKey("users.id"), nullable=False)
-    token = Column(String, unique=True, nullable=False)
+    # SHA-256 of the raw token, so a leaked database holds no usable session. The raw value
+    # exists only in the sign-in response.
+    token_hash = Column(String, unique=True, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     ip_address = Column(String, nullable=True)
     user_agent = Column(String, nullable=True)
@@ -117,8 +125,8 @@ from pydantic import BaseModel
 # Plain str on purpose: the email is canonicalized and validated by normalize_email /
 # is_valid_email in routes.py, never by a schema validator (EmailStr) that would run on
 # the raw input first — validate-before-canonicalize is CWE-180. Pydantic does not coerce to
-# str, so a missing or non-string field is a 422 before any lookup, alike for known and
-# unknown accounts.
+# str, so a missing or non-string field is a 400 (see main.py) before any lookup, alike for
+# known and unknown accounts.
 class SignUpRequest(BaseModel):
     email: str
     password: str
@@ -260,12 +268,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db import SessionLocal, get_db
+from db import SessionLocal, describe_error, get_db
 from mailer import (
     send_existing_account_notice,
     send_password_changed_notice,
@@ -288,12 +296,6 @@ from schemas import (
 
 logger = logging.getLogger("auth")
 
-# This GET must never be disk-cached, or the browser keeps replaying "signed in" with a
-# stale profile after the session has expired server-side. Declared once and applied on
-# both the 200 and the 401 — a raised HTTPException builds its own response, so it needs
-# the header passed explicitly rather than inheriting the one set below.
-NO_STORE = {"Cache-Control": "no-store"}
-
 router = APIRouter(prefix="/api/auth")
 
 SESSION_DURATION = timedelta(days=7)
@@ -302,7 +304,8 @@ PASSWORD_RESET_DURATION = timedelta(minutes=30)
 
 # The one header your proxy overwrites on every request (cf-connecting-ip, x-real-ip, ...).
 # Unset means the socket address. Never the first X-Forwarded-For entry: a proxy that
-# appends leaves it exactly as the client sent it.
+# appends leaves it exactly as the client sent it. Run uvicorn with --no-proxy-headers: by
+# default it replaces the socket address with an X-Forwarded-For entry when the peer is local.
 CLIENT_IP_HEADER = os.environ.get("CLIENT_IP_HEADER")
 
 
@@ -406,12 +409,22 @@ async def mail_token_if_registered(email: str, purpose: str, duration: timedelta
             raw, verification = new_verification_token(user.id, user.email, purpose, duration)
             db.add(verification)
             await db.commit()
-    except Exception:
+    except Exception as exc:
         # Token not stored, so there is nothing to mail
-        logger.exception("Issuing a %s token failed", purpose)
+        logger.error("Issuing a %s token failed: %s", purpose, describe_error(exc))
         return
 
     await send_verification_link(user.email, purpose, raw)
+
+
+async def lock_user(db: AsyncSession, user_id: str) -> str | None:
+    """Lock the user row until the transaction ends, and return its email."""
+    # key_share=True is FOR NO KEY UPDATE. It stops complete_sign_in, but not the foreign-key
+    # check of an insert that points at this user, which a plain FOR UPDATE could deadlock with.
+    result = await db.execute(
+        select(User.email).where(User.id == user_id).with_for_update(key_share=True)
+    )
+    return result.scalar_one_or_none()
 
 
 async def complete_sign_in(
@@ -426,8 +439,8 @@ async def complete_sign_in(
     Runs in the caller's transaction, which the caller commits before it answers. None means
     refused: roll back and return the generic 401.
     """
-    # Lock the user row, then the credential row: a password reset takes both in this order.
-    # Either it commits first and we see its result, or it waits for our commit and deletes
+    # Lock the user row, then the credential row. A password reset takes the user row first too:
+    # either it commits first and we see its result, or it waits for our commit and deletes
     # the session we insert. Without the locks, a sign-in that read the old hash just before
     # the reset would insert its session just after, and survive it.
     result = await db.execute(
@@ -438,7 +451,8 @@ async def complete_sign_in(
         .execution_options(populate_existing=True)
     )
     user = result.scalar_one_or_none()
-    # No ban flag in this build. When there is one, refuse a banned user here, for every method
+    # No ban flag in this build. When there is one, refuse a banned user here, for every method,
+    # and in GET /session too, so a session the ban failed to delete dies on its next request.
     if not user:
         return None
 
@@ -459,7 +473,7 @@ async def complete_sign_in(
     db.add(
         Session(
             user_id=user.id,
-            token=token,
+            token_hash=hash_token(token),
             expires_at=now + SESSION_DURATION,
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -563,24 +577,24 @@ async def sign_in(req: SignInRequest, request: Request, db: AsyncSession = Depen
 
 @router.get("/session", response_model=SessionResponse)
 async def get_session(
-    response: Response,
     authorization: str = Header(default=""),
     db: AsyncSession = Depends(get_db),
 ):
-    response.headers.update(NO_STORE)
-
     token = authorization.removeprefix("Bearer ").strip()
     if not token:
-        raise HTTPException(status_code=401, detail="Unauthorized", headers=NO_STORE)
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
-    result = await db.execute(select(Session).where(Session.token == token))
+    result = await db.execute(select(Session).where(Session.token_hash == hash_token(token)))
     session = result.scalar_one_or_none()
 
     if not session or session.expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Unauthorized", headers=NO_STORE)
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
     result = await db.execute(select(User).where(User.id == session.user_id))
-    user = result.scalar_one()
+    user = result.scalar_one_or_none()
+    # Deleted since. A banned user is refused here too, once there is a ban flag
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
     return SessionResponse(
         user=UserResponse.model_validate(user),
@@ -597,7 +611,7 @@ async def sign_out(
     if token:
         # No row is fine, the session is already gone. A database error must stay a 500:
         # "signed out" about a session that still works is worse than an error.
-        await db.execute(delete(Session).where(Session.token == token))
+        await db.execute(delete(Session).where(Session.token_hash == hash_token(token)))
         await db.commit()
 
     return StatusResponse(success=True)
@@ -619,7 +633,6 @@ async def send_verify_email(req: VerifyEmailSendRequest, background: BackgroundT
 
 @router.post("/verify-email/confirm", response_model=StatusResponse)
 async def confirm_verify_email(req: VerifyEmailConfirmRequest, db: AsyncSession = Depends(get_db)):
-    now = datetime.now(timezone.utc)
     token_hash = hash_token(req.token)
 
     # The purpose is part of the lookup: a password-reset token must not be
@@ -635,8 +648,13 @@ async def confirm_verify_email(req: VerifyEmailConfirmRequest, db: AsyncSession 
     if not verification:
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
+    # User row first, then the token, as in a password reset. The other way round, a reset of the
+    # same account deadlocks with this: each holds the row the other one needs next.
+    await lock_user(db, verification.user_id)
+
     # Consume with one conditional write and check the affected-row count — a
     # find-then-update here is a race, and two requests would both redeem the link
+    now = datetime.now(timezone.utc)
     consumed = await db.execute(
         update(VerificationToken)
         .where(
@@ -724,6 +742,10 @@ async def confirm_password_reset(
     # From here to the last commit is one transaction. An error rolls all of it back: old
     # password, old sessions, link still usable — never a new password with the attacker's
     # session still alive.
+    #
+    # The user row comes first, because it is the one row complete_sign_in locks for every method.
+    current_email = await lock_user(db, verification.user_id)
+
     now = datetime.now(timezone.utc)
     consumed = await db.execute(
         update(VerificationToken)
@@ -737,6 +759,13 @@ async def confirm_password_reset(
 
     if consumed.rowcount != 1:
         await db.rollback()
+        raise HTTPException(status_code=400, detail="Invalid or expired token")
+
+    if current_email != verification.email:
+        # The user is gone, or now holds a different address and the proof says nothing about
+        # it. Commit, do not roll back: the token was consumed above and a spent link is never
+        # revived, even though this reset changes nothing else.
+        await db.commit()
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
     # Claim the row if it has never proven mailbox control. email_verified belongs in
@@ -768,24 +797,10 @@ async def confirm_password_reset(
             )
         )
     else:
-        # Nothing flipped, which is one of three outcomes: the row is already
-        # verified (rotate its password in place), or it is gone, or it now holds a
-        # different address and the proof says nothing about it. Lock the row, as the flip
-        # above does: complete_sign_in waits for this lock.
-        result = await db.execute(
-            select(User).where(User.id == verification.user_id).with_for_update()
-        )
-        user = result.scalar_one_or_none()
-
-        if not user or user.email != verification.email:
-            # Commit, do not roll back: the token was consumed above and a spent link
-            # is never revived, even though this reset changes nothing else.
-            await db.commit()
-            raise HTTPException(status_code=400, detail="Invalid or expired token")
-
+        # Already verified: rotate the password in place
         result = await db.execute(
             select(Account).where(
-                Account.user_id == user.id,
+                Account.user_id == verification.user_id,
                 Account.provider_id == "credential",
             )
         )
@@ -796,14 +811,14 @@ async def confirm_password_reset(
         else:
             db.add(
                 Account(
-                    user_id=user.id,
+                    user_id=verification.user_id,
                     provider_id="credential",
-                    account_id=user.id,
+                    account_id=verification.user_id,
                     password_hash=hashed,
                 )
             )
 
-    # Send the credential write before the delete: it is what a sign-in in progress blocks on
+    # Credential first, sessions last: the order every transaction that revokes sessions keeps
     await db.flush()
 
     # A reset is the remedy for a compromised account: revoke every session so the
@@ -825,14 +840,20 @@ async def confirm_password_reset(
 
 
 # --- main.py ---
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
+from db import describe_error
 from mailer import warn_if_mail_is_not_configured
 from routes import router
+
+logger = logging.getLogger("auth")
 
 
 @asynccontextmanager
@@ -845,7 +866,29 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(router)
 
 
-# Clients parse every reply as JSON. The server still logs the exception.
-@app.exception_handler(Exception)
-async def internal_error(request: Request, exc: Exception) -> JSONResponse:
-    return JSONResponse({"detail": "Internal server error"}, status_code=500)
+# Malformed JSON, a missing field and a wrong type get one answer. FastAPI's own is a 422 that
+# repeats the submitted values, which can include the password.
+@app.exception_handler(RequestValidationError)
+async def invalid_body(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse({"detail": "Invalid request body"}, status_code=400)
+
+
+# The one place that sets no-store, on errors too: auth replies hold tokens, and a cached
+# GET /session would replay "signed in" after the session has expired. Unhandled errors become
+# JSON here, because Starlette's own 500 is made outside every middleware and would miss the
+# header.
+@app.middleware("http")
+async def finish_reply(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        if isinstance(exc, SQLAlchemyError):
+            logger.error("%s %s: %s", request.method, request.url.path, describe_error(exc))
+        else:
+            logger.exception("%s %s failed", request.method, request.url.path)
+        response = JSONResponse({"detail": "Internal server error"}, status_code=500)
+    if request.url.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
