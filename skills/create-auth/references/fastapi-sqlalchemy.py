@@ -394,7 +394,12 @@ async def mail_token_if_registered(email: str, purpose: str, duration: timedelta
     # account. The request's own db session is closed by then; open a new one.
     try:
         async with SessionLocal() as db:
-            result = await db.execute(select(User).where(User.email == email))
+            # Locks the user row, like lock_user below. Without that, two overlapping requests
+            # each miss the other's token and leave two working links, and a request can
+            # deadlock with a reset.
+            result = await db.execute(
+                select(User).where(User.email == email).with_for_update(key_share=True)
+            )
             user = result.scalar_one_or_none()
             if not user or (purpose == "verify-email" and user.email_verified):
                 return

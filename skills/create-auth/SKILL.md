@@ -235,7 +235,7 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 **POST /api/auth/verify-email/send**
 
 - Body: `{ email }` (canonicalize through the sign-up helper before lookup). Sign-up issues its first token itself; this route exists for resends
-- Delete the user's outstanding `"verify-email"` tokens, then issue one: ≥32 bytes crypto-random, store only its SHA-256, `expiresAt` ≤ 24 h
+- In one transaction, lock the user row, delete the user's outstanding `"verify-email"` tokens, then issue one. Without the lock, two overlapping requests leave two live links, and a request can deadlock with a password reset. The token is ≥32 bytes crypto-random, store only its SHA-256, `expiresAt` ≤ 24 h
 - Email the link, built on a **configured** public base URL — never on the request's `Host` / `X-Forwarded-Host`, which the caller controls (reset-link poisoning; see `references/pitfalls/oauth-redirect-request-url.md`). Return 200 **always**, whether or not the address has an account — this endpoint must not reveal which addresses are registered, by body, latency or failure. Issue the token and send the mail in the background (see "A uniform body is not enough" below)
 - Rate limit per address and per IP (3 per hour is reasonable) — it sends mail on demand
 
@@ -251,7 +251,7 @@ One table serves both flows; `purpose` keeps them apart and MUST be matched at r
 **POST /api/auth/password-reset/request**
 
 - Body: `{ email }` (canonicalize through the sign-up helper before lookup)
-- Same contract as `verify-email/send`: delete outstanding `"password-reset"` tokens, issue one with `expiresAt` ≤ 30 min, return 200 **always**, rate limit per address and per IP
+- Same contract as `verify-email/send`: lock the user row, delete outstanding `"password-reset"` tokens, issue one with `expiresAt` ≤ 30 min, return 200 **always**, rate limit per address and per IP
 
 **POST /api/auth/password-reset/confirm**
 

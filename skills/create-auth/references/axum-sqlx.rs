@@ -311,8 +311,9 @@ const PASSWORD_RESET_DURATION_MINUTES: i64 = 30;
 
 // Drops the user's outstanding tokens for this purpose and issues one fresh 32-byte token.
 // Only its SHA-256 is stored; the raw value is returned to the caller, goes straight into the
-// emailed link, and is never written down. Takes a connection so that sign-up can call it
-// inside its transaction.
+// emailed link, and is never written down. Call it in a transaction: it locks the user row
+// first. Without that, two overlapping requests each miss the other's token and leave two
+// working links, and a request can deadlock with a reset.
 async fn issue_verification_token(
     conn: &mut PgConnection,
     user_id: &str,
@@ -320,6 +321,9 @@ async fn issue_verification_token(
     purpose: &str,
     ttl: Duration,
 ) -> Result<String, sqlx::Error> {
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user_id)
+        .execute(&mut *conn).await?;
     sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND purpose = $2")
         .bind(user_id).bind(purpose)
         .execute(&mut *conn).await?;
@@ -708,11 +712,11 @@ async fn verify_email_send(
             .fetch_optional(&state.pool).await?;
         let Some((user_id,)) = row else { return Ok(()) };
 
-        let mut conn = state.pool.acquire().await?;
+        let mut tx = state.pool.begin().await?;
         let raw_token = issue_verification_token(
-            &mut conn, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
+            &mut tx, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
         ).await?;
-        drop(conn); // do not hold a pooled connection while the mail provider is slow
+        tx.commit().await?; // before the mail: no lock or connection is held while the provider is slow
         state.send_verify_email_link(&email, &raw_token).await
     });
 
@@ -779,11 +783,11 @@ async fn password_reset_request(
             .fetch_optional(&state.pool).await?;
         let Some((user_id,)) = row else { return Ok(()) };
 
-        let mut conn = state.pool.acquire().await?;
+        let mut tx = state.pool.begin().await?;
         let raw_token = issue_verification_token(
-            &mut conn, &user_id, &email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
+            &mut tx, &user_id, &email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
         ).await?;
-        drop(conn);
+        tx.commit().await?;
         let link = state.token_link("reset-password", &raw_token);
         state.send_mail(&email, "Reset your password", format!("Choose a new password:\n{link}")).await
     });

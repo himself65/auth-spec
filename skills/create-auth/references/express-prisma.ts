@@ -287,10 +287,11 @@ async function lockUser(tx: Prisma.TransactionClient, userId: string): Promise<v
 }
 
 // Issues a fresh link token and returns the raw value for the email. Outstanding tokens
-// for the same user and purpose are dropped so only the newest link works. `db` is either the
-// client or a transaction, so that sign-up can issue the token along with the user.
+// for the same user and purpose are dropped so only the newest link works. Call it in a
+// transaction: without the lock, two overlapping requests each miss the other's token and leave
+// two working links, and a request can deadlock with a reset.
 async function issueVerificationToken(
-  db: Prisma.TransactionClient,
+  tx: Prisma.TransactionClient,
   userId: string,
   email: string,
   purpose: TokenPurpose,
@@ -298,8 +299,9 @@ async function issueVerificationToken(
 ): Promise<string> {
   const token = crypto.randomBytes(32).toString("base64url");
 
-  await db.verificationToken.deleteMany({ where: { userId, purpose } });
-  await db.verificationToken.create({
+  await lockUser(tx, userId);
+  await tx.verificationToken.deleteMany({ where: { userId, purpose } });
+  await tx.verificationToken.create({
     data: {
       userId,
       purpose,
@@ -537,12 +539,8 @@ router.post("/verify-email/send", handle(async (req, res) => {
   });
   if (user) {
     inBackground("verification mail", async () => {
-      const token = await issueVerificationToken(
-        prisma,
-        user.id,
-        email,
-        "verify-email",
-        VERIFY_EMAIL_TTL_MS,
+      const token = await prisma.$transaction((tx) =>
+        issueVerificationToken(tx, user.id, email, "verify-email", VERIFY_EMAIL_TTL_MS),
       );
       await sendVerifyEmailLink(email, token);
     });
@@ -617,12 +615,8 @@ router.post("/password-reset/request", handle(async (req, res) => {
   const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (user) {
     inBackground("password reset mail", async () => {
-      const token = await issueVerificationToken(
-        prisma,
-        user.id,
-        email,
-        "password-reset",
-        PASSWORD_RESET_TTL_MS,
+      const token = await prisma.$transaction((tx) =>
+        issueVerificationToken(tx, user.id, email, "password-reset", PASSWORD_RESET_TTL_MS),
       );
       await sendPasswordResetLink(email, token);
     });

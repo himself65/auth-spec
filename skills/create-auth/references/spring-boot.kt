@@ -146,7 +146,7 @@ interface UserRepository : JpaRepository<User, String> {
     @Query("select id, email, name from users where id = :id for share", nativeQuery = true)
     fun lockForShare(@Param("id") id: String): LockedUser?
 
-    // For revoking sessions; call inside a transaction, before any other lock. NO KEY: it stops
+    // For revoking sessions and issuing links; call inside a transaction, before any other lock. NO KEY: it stops
     // lockForShare, but not the foreign-key check of an insert that points at this user, which a
     // plain FOR UPDATE could deadlock with.
     @Query("select id, email, name from users where id = :id for no key update", nativeQuery = true)
@@ -395,8 +395,11 @@ class AuthController(
             if (user != null && !(purpose == purposeVerifyEmail && user.emailVerified)) {
                 val (raw, token) = newVerificationToken(user.id, user.email, purpose, ttl)
                 // One outstanding token per purpose: issuing a new one retires the old. The mail
-                // goes out only after this has committed.
+                // goes out only after this has committed. Without the lock, two overlapping
+                // requests each miss the other's token and leave two working links, and a
+                // request can deadlock with a reset.
                 tx.executeWithoutResult {
+                    userRepo.lockForUpdate(user.id)
                     tokenRepo.deleteByUserIdAndPurpose(user.id, purpose)
                     tokenRepo.save(token)
                 }
