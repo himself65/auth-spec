@@ -136,7 +136,8 @@ async function confirmReset(raw, newPassword) {
     if (changed.count !== 1) return null; // address changed since issuance: token stays spent
     await tx.session.deleteMany({ where: { userId: row.userId } });
     await tx.resetToken.deleteMany({ where: { userId: row.userId, consumedAt: null } });
-    // …plus refresh tokens, trusted devices, pending 2FA challenges, if the app has them
+    // …plus magic links and sign-in codes for this address, refresh tokens, trusted devices,
+    // pending 2FA challenges, if the app has them
     return row.userId;
   });
   if (!userId) throw invalid();
