@@ -108,6 +108,8 @@ Outside the app's folder `pg` does not resolve; use `createRequire` on the app's
 
 - **The request never reaches the gate.** The app talks to another database, writes another table, or refuses earlier. Send the request alone first.
 - **Everything hangs.** The app has one connection, or the second request needs the same gate. Give the pool at least three connections; gate the statement only the first request runs.
+- **The second request never ends.** It waits for a lock the first one holds. That is the protection at work: note the line, open the gate, and look at the result.
+- **The token is only in a mail.** Read it from the app's log or a local fake mail server, or insert the hash of one you made up.
 - **A timeout of the app hits first.** Look for `statement_timeout`, `lock_timeout`, an ORM transaction timeout. Such a limit also narrows the window in production; say so.
 - **It passes.** Print the order that really happened before you call it harmless: was the first request still standing at the gate when the second one ended?
 
@@ -117,4 +119,4 @@ The same idea works with other stores: MySQL has `GET_LOCK` in triggers but no t
 
 ## How wide is the window
 
-A gate shows that an order is possible, not how likely it is. With all gates open, send the pair 30 to 100 times, starting the second request after different delays, and report "27 of 30 when the sign-in starts 50 ms after the reset". This says more to a reader than any trace. Zero hits do not take back a finding that a gate proved; say that only the gate reached it.
+A gate shows that an order is possible, not how likely it is. Remove the gates first (`drop schema race_gate cascade`): even an open one adds work to every write. Measure the slowest step, usually the password hash, and spread the delays around it: a bug that never showed in an even spread of 0 to 600 ms came up 4 times in 200 when aimed at 260 to 360 ms. Send the pair 30 to 100 times and report "27 of 30 when the sign-in starts 50 ms after the reset". This says more to a reader than any trace. Zero hits do not take back a finding that a gate proved; say that only the gate reached it.

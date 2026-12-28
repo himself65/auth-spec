@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+// Check a TLA+ model that is laid out like Login.tla, and check that the model can fail.
+//   node tlc.mjs Login.tla           the four runs below
+//   node tlc.mjs Login.tla --full    with everything TLC printed about the code as it is
+// 1. With no defects, every rule holds and nothing deadlocks.
+// 2. Every defect in AllDefects, on its own, is caught.
+// 3. Every request in Requests can succeed; otherwise it was never really tried.
+// 4. With CodeDefects, the code as it is: every rule that breaks, with the shortest order that breaks it.
+// Exit code: 0 nothing breaks in 4, 1 something does, 2 the model itself is not in order (1 to 3).
+// Needs Node 18 and Java 11. Downloads TLC once and checks its hash; set TLA2TOOLS to use your own jar.
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const JAR_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar";
+const JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
+
+export async function findJar() {
+  if (process.env.TLA2TOOLS) return path.resolve(process.env.TLA2TOOLS);
+  const jar = path.join(os.homedir(), ".cache", "auth-spec", "tla2tools-1.7.4.jar");
+  if (!fs.existsSync(jar)) {
+    const response = await fetch(JAR_URL);
+    if (!response.ok) throw new Error(`Downloading TLC failed: ${response.status}`);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    if (hash !== JAR_SHA256) throw new Error(`The TLC jar has the wrong hash: ${hash}`);
+    fs.mkdirSync(path.dirname(jar), { recursive: true });
+    fs.writeFileSync(`${jar}.${process.pid}`, bytes);
+    fs.renameSync(`${jar}.${process.pid}`, jar);
+  }
+  return jar;
+}
+
+/** Run TLC in a directory of its own: `files` is name -> text and has run.cfg. Returns what it printed. */
+export function runTlc(jar, files, module, { workers = "1", args = [] } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlc-"));
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+  // Its own temp directory: TLC unpacks modules there, and two starting together would clash.
+  const jvm = workers === "1" ? ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"] : ["-XX:+UseParallelGC"];
+  return new Promise((resolve, reject) => {
+    const java = spawn("java", [`-Djava.io.tmpdir=${dir}`, ...jvm, "-cp", jar, "tlc2.TLC",
+      "-workers", workers, ...args, "-config", "run.cfg", module], { cwd: dir });
+    let out = "";
+    java.stdout.on("data", (chunk) => { out += chunk; });
+    java.stderr.on("data", (chunk) => { out += chunk; });
+    java.on("error", reject);
+    java.on("close", () => { fs.rmSync(dir, { recursive: true, force: true }); resolve(out); });
+  });
+}
+
+/** Call `work` for every item, a few at a time. Results are in the order of the items. */
+export async function inParallel(items, work) {
+  const results = [];
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next++; results[i] = await work(items[i]); } };
+  await Promise.all(Array.from({ length: Math.min(4, os.availableParallelism?.() ?? 2) }, worker));
+  return results;
+}
+
+/** One line per step: which request moved, the comment on that statement, and what changed for everyone. */
+function shortTrace(out, source) {
+  const lines = source.split("\n");
+  const at = {};
+  return out.slice(out.indexOf("State 1:")).split(/^\d+ states generated/m)[0].split(/^State (?=\d+:)/m).slice(1).map((state, i) => {
+    const values = Object.fromEntries([...state.matchAll(/^\/\\ (\w+) = ([\s\S]*?)(?=^\/\\ |(?![\s\S]))/gm)].map((m) => [m[1], m[2].replace(/\s+/g, " ").trim()]));
+    const moved = [...(values.pc ?? "").matchAll(/(\w+) \|-> "([^"]*)"/g)]
+      .filter(([, who, to]) => at[who] !== to).map(([, who, to]) => { const from = at[who]; at[who] = to; return `${who}: ${from} -> ${to}`; });
+    // The comment at the end of the action, or else the nearest line above it that is only a comment.
+    const [first, last] = (state.match(/line (\d+), col \d+ to line (\d+)/) ?? [0, 0, 0]).slice(1).map((n) => n - 1);
+    let comment = lines.slice(first, last + 1).find((line) => line.includes("\\*"));
+    for (let up = first - 1; !comment && lines[up]?.trim(); up--) if (/^\s*\\\*/.test(lines[up])) comment = lines[up];
+    comment = (comment ?? "").split("\\*").at(-1).trim().replace(/\s{2,}/g, "  ");
+    const shared = ["user", "rows"].filter((name) => values[name]).map((name) => `\n       ${name} = ${values[name]}`).join("");
+    return `  ${String(i + 1).padStart(2)}. ${i ? `${moved.join(", ")}   ${comment}` : "start"}${shared}`;
+  }).join("\n");
+}
+
+/** All runs for one model. `code` holds what breaks with CodeDefects, `faults` what is wrong with the model itself. */
+export async function checkModel(source, jar, { log = () => {} } = {}) {
+  const name = source.match(/^-{4,}\s*MODULE\s+(\w+)/m)?.[1];
+  const rules = source.split(/^\\\* RULES.*$/m)[1]?.match(/^[A-Za-z]\w*(?=\s*==)/gm) ?? [];
+  if (!name || !rules.length) throw new Error('The model needs a MODULE line, and its rules after a line that starts with "\\* RULES"');
+  const wrapper = `---- MODULE Run ----
+EXTENDS ${name}, TLC
+CONSTANTS Which, Who
+Missing == CASE Which = "none" -> {} [] Which = "code" -> CodeDefects [] OTHER -> {Which}
+Never == pc[Who] # "ok"
+ASSUME PrintT(<<"defects", AllDefects>>) /\\ PrintT(<<"requests", Requests>>)
+ASSUME CodeDefects \\subseteq AllDefects
+====
+`;
+  const run = async (which, { check = rules, who = "", deadlock = true } = {}) => {
+    const cfg = ["SPECIFICATION Spec", "CONSTANTS", `Which = "${which}"`, `Who = "${who}"`, "Defects <- Missing",
+      ...(check.length ? [`INVARIANTS ${check.join(" ")}`] : []), `CHECK_DEADLOCK ${deadlock ? "TRUE" : "FALSE"}`].join("\n");
+    const out = await runTlc(jar, { [`${name}.tla`]: source, "Run.tla": wrapper, "run.cfg": cfg }, "Run.tla", { args: ["-difftrace"] });
+    const broken = out.match(/Invariant (\w+) is violated/)?.[1] ?? (out.includes("Deadlock reached") ? "deadlock" : "");
+    if (!broken && !out.includes("No error has been found")) throw new Error(`TLC did not finish:\n${out}`);
+    return { out, broken, trace: broken ? shortTrace(out, source) : "", states: out.match(/([\d,]+) distinct states found/g)?.at(-1) };
+  };
+  const names = (out, what) => out.match(new RegExp(`<<\\s*"${what}",\\s*\\{([^}]*)\\}`))[1].match(/[^",\s]+/g) ?? [];
+
+  const faults = [];
+  const report = (ok, text) => { if (!ok) faults.push(text); log(`${ok ? "ok  " : "FAIL"} ${text}`); };
+  const design = await run("none");
+  report(!design.broken, design.broken ? `no defects: breaks ${design.broken}\n${design.trace}` : `no defects: every rule holds, ${design.states}`);
+  await inParallel(names(design.out, "defects"), async (defect) => {
+    const { broken } = await run(defect);
+    report(Boolean(broken), `${defect}: ${broken ? `caught by ${broken}` : "no rule notices it"}`);
+  });
+  await inParallel(names(design.out, "requests"), async (who) => {
+    const { broken } = await run("none", { check: ["Never"], who, deadlock: false });
+    report(Boolean(broken), `${who}: ${broken ? "can succeed" : "never succeeds, so nothing about it was tried"}`);
+  });
+  // One rule at a time: TLC stops at the first that breaks. The empty entry looks for a deadlock only.
+  const code = (await inParallel([...rules, ""], (rule) => run("code", { check: rule ? [rule] : [], deadlock: !rule })))
+    .filter((result) => result.broken);
+  return { faults, code };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  const file = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
+  try {
+    if (!file) throw new Error("usage: node tlc.mjs Login.tla [--full]");
+    const { faults, code } = await checkModel(fs.readFileSync(file, "utf8"), await findJar(), { log: console.log });
+    console.log(code.length ? "\nThe code as it is:" : "\nThe code as it is: no rule breaks.");
+    for (const { broken, trace, out } of code) console.log(`breaks ${broken}\n${process.argv.includes("--full") ? out : trace}`);
+    if (faults.length) console.log(`\n${faults.length} FAIL above: put the model in order before you believe the last part.`);
+    process.exitCode = faults.length ? 2 : code.length ? 1 : 0;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

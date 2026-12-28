@@ -52,6 +52,16 @@ With the plugin installed, ask your agent:
 
 It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with a test for each. Your app's code is not changed to run the tests.
 
+It starts with a table that needs no overlap at all: for each thing that opens an account, does a reset, a password change and a ban end it? For rules that a list of steps cannot express, such as skipping two-step verification or a password planted by somebody who signed up with your address, it has a [TLA+ template](skills/find-auth-races/references/tla.md).
+
+To install only this skill:
+
+```bash
+npx skills add himself65/auth-spec --skill find-auth-races
+```
+
+Nothing to install: paste [prompts/find-auth-bugs.md](prompts/find-auth-bugs.md) into your coding agent. The skill is faster and steadier, because it brings its own checker and test tools.
+
 You can also use the program alone: `node skills/find-auth-races/scripts/check-flows.mjs auth-flows.json`. [flow-map.md](skills/find-auth-races/references/flow-map.md) describes the file.
 
 ## Evals
@@ -60,7 +70,7 @@ Changes to the skills are measured, not eyeballed: [`evals/`](evals/) holds a `c
 
 ## Model
 
-`formal/` holds a TLA+ model of the locking rules in `create-auth`: sign-in, links, password reset and ban running at the same time. It also holds a proof in Lean that requests which follow those rules are safe in any number. `pnpm formal` checks both, and checks that the program in `find-auth-races` agrees with them. See [`formal/README.md`](formal/README.md) for what it does and does not show.
+`formal/` holds a TLA+ model of the locking rules in `create-auth`: sign-in, links, password reset and ban running at the same time. It also holds a proof in Lean that requests which follow those rules are safe in any number. `pnpm formal` checks both, checks that the program in `find-auth-races` agrees with them, and tests the TLA+ template. See [`formal/README.md`](formal/README.md) for what it does and does not show.
 
 ## License
 

@@ -1,11 +1,13 @@
 ---
 name: find-auth-races
-description: Find login bugs that reading the code misses, and prove each one against a running app. Use when the user wants to test their login, password reset, session revocation, account ban, magic link, 2FA or refresh-token code for race conditions, for access that outlives a password reset or a ban, or for one-time links that work twice; or asks to "prove", "reproduce" or "model-check" auth bugs.
+description: Find login bugs that reading the code misses, and prove each one against a running app. Use when the user wants to test their login, password reset, session revocation, account ban, magic link, 2FA or refresh-token code for race conditions, for access that outlives a password reset or a ban, or for one-time links that work twice; or asks to "prove", "reproduce", "model-check" or write a TLA+ model of auth code.
 ---
 
 # Find Auth Races
 
 A login system can be right in every single request and still be wrong when two overlap. A thief signs in with the stolen password; while the server is still hashing it, the owner resets the password and all sessions are deleted; then the thief's session is stored. The owner was told the account is safe.
+
+Some holes do not even need an overlap: the reset ends the sessions, and nobody thought of the remembered device.
 
 You find these in three steps: **copy** the flows out of the code, let a program **try every order** in which they can overlap, then **run** the bad orders against the real app and a real database.
 
@@ -22,9 +24,24 @@ Read the whole repository, not only `auth/`. List:
 3. **What each request relies on** when it opens something: the password hash it compared, the link, the session of the caller.
 4. **Where access is checked on use.** If every request reads the user row and refuses a disabled one, a leftover session of a disabled user does nothing, until somebody enables the account again.
 
+### Who forgot to clean up?
+
+Make a table: one row for everything in list 1, one column for every action in list 2. Each cell says **ended** (with the line that does it), **kept on purpose** (with the reason) or **forgotten**.
+
+| | Password reset | Password change | Ban |
+|---|---|---|---|
+| session | ended, `reset.ts:34` | ended, `change.ts:51` | ended, `ban.ts:12` |
+| remembered device | **forgotten** | ended, `change.ts:52` | refused on use, `device.ts:20` |
+| unused sign-in link | ended, `reset.ts:35` | **forgotten** | refused on use, `link.ts:18` |
+| passkey | kept: only the owner could add it | kept, same reason | refused on use, `passkey.ts:41` |
+
+A forgotten cell needs no overlap and no luck, so it is worse than a race, and in most apps it is the first real bug. It goes to step 3 like every other candidate, with a test that sends one request after the other. Also name what is missing altogether: with no sign-out, no device list and no password change, a reset is the only way to get a thief out.
+
+### The map
+
 Then write the map as `auth-flows.json`, outside the repository unless the user wants to keep it. Read [references/flow-map.md](references/flow-map.md) first; it has the steps, an example, and the translations that are easy to get wrong. Copy what the code **does**, statement by statement, with `@ file:line`. An ORM call without an explicit transaction is its own transaction.
 
-`ends` is not copied from the code. It says what the request **should** end. Ask the user where that is a product decision (does a password change end API keys?); otherwise take the strict answer for a reset and say so in the report.
+`ends` is not copied from the code. It says what the request **should** end. Ask the user where that is a product decision (does a password change end API keys?); otherwise take the strict answer for a reset and say so in the report. What the table keeps on purpose goes into `leaves`.
 
 ## Step 2: Try every order
 
@@ -38,7 +55,7 @@ When it finds nothing, it also says how far that goes. Two or three requests at 
 
 It covers PostgreSQL at READ COMMITTED (the default), and Redis-like stores through `"kv": true`. For MySQL, SQLite or another isolation level, use its output only as a list of what to try.
 
-It cannot see everything. Also look for these by hand:
+It cannot see everything. **For planted passwords, two-step verification, limits on guesses and "the last one cannot be removed"**, write a small TLA+ model if the code does not settle it: [references/tla.md](references/tla.md) has a template that runs. Also look for these by hand:
 
 | Look for | Goes wrong as |
 |---|---|
@@ -58,13 +75,17 @@ Read [references/reproduce.md](references/reproduce.md). In short: start the app
 - **Write each test as what should hold**, so a failing test is the proof and the same test guards the fix. Tell the user so, or red tests look like a broken check.
 - **Run controls.** Without the overlap, the old password must fail after the reset, and a normal sign-in must work. Otherwise the test proves nothing.
 - **A candidate that does not reproduce** gets one more look at the map. Then report it as ruled out, with the line of code that saves it.
+- **Ask what it gives.** Could the same person get the same thing just after the reset, by asking again? Then it is not a finding, however well it reproduces.
+- **Nothing found?** Show that your tests can fail: take the locks and second looks out of a **copy** of the app, outside the repository, and run them there.
 - **No way to run the app?** Say so. Report the candidates as unconfirmed, apart from the findings.
 
 ## Step 4: Report
 
 Sort by what an attacker gets. For each finding: what the attacker does and gains, in one or two plain sentences; the order of events; `file:line` of the statement that has to change; the test that shows it and its output; how wide the window is, measured where you can: run the pair many times without gates and count ([how](references/reproduce.md#how-wide-is-the-window)). State what they need first: a finding that needs the current password or an open session is less than one that needs nothing, but surviving a reset is the reason resets exist.
 
-Then, briefly: candidates ruled out and why, what was not covered, and which `ends` you assumed.
+Keep apart what reproduces but is a decision for the user: a session from before a ban that works again once the ban is lifted, or a new device that needs no recent sign-in. Say what happens and what each answer would cost. Do not count it as a bug.
+
+Then, briefly: the table from step 1, candidates ruled out and why, what was not covered, and which `ends` you assumed.
 
 ## Step 5: Fix, if asked
 
