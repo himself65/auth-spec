@@ -41,11 +41,26 @@ Writing auth yourself helps you understand how it actually works — password ha
 | Skill | Description | Platform |
 |---|---|---|
 | [create-auth](skills/create-auth/) | Scaffold sign-up, sign-in, session, and sign-out endpoints with security best practices | All |
+| [find-auth-races](skills/find-auth-races/) | Find login bugs that only show when requests overlap, and prove them against your running app | Any language; PostgreSQL |
 | [security-best-practice](skills/security-best-practice/) | Audit and harden your auth code against OWASP top 10 and common security pitfalls | All |
+
+## Test your own login system
+
+With the plugin installed, ask your agent:
+
+> Use find-auth-races on this repository. Can anyone stay in an account after a password reset or a ban?
+
+It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with a test for each. Your app's code is not changed to run the tests.
+
+You can also use the program alone: `node skills/find-auth-races/scripts/check-flows.mjs auth-flows.json`. [flow-map.md](skills/find-auth-races/references/flow-map.md) describes the file.
 
 ## Evals
 
 Changes to the skills are measured, not eyeballed: [`evals/`](evals/) holds a `claude plugin eval` suite of planted-vulnerability audits, scaffolding tasks and false-positive/trigger controls. Before changing a skill, run `pnpm eval:compare` locally: it scores the base branch and your working tree on the same cases and flags any regression. See [`evals/README.md`](evals/README.md).
+
+## Model
+
+`formal/` holds a TLA+ model of the locking rules in `create-auth`: sign-in, links, password reset and ban running at the same time. `pnpm formal` checks it, and checks that the program in `find-auth-races` agrees with it. See [`formal/README.md`](formal/README.md) for what it does and does not show.
 
 ## License
 

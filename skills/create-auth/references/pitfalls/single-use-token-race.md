@@ -16,11 +16,14 @@ return signInByEmail(row.email);
 // exactly-one-row-changed decides who wins
 const row = await db.magicLinkToken.findUnique({ where: { tokenHash } });
 if (!row) return unauthorized();
-const consumed = await db.magicLinkToken.deleteMany({
-  where: { id: row.id, expiresAt: { gt: new Date() } },
+return db.$transaction(async (tx) => {
+  await lockUserByEmail(row.email, tx); // first, or the session can outlive a password reset
+  const consumed = await tx.magicLinkToken.deleteMany({
+    where: { id: row.id, expiresAt: { gt: new Date() } },
+  });
+  if (consumed.count !== 1) return unauthorized(); // a concurrent request got here first
+  return signInByEmail(row.email, tx); // sign-up gate, strip if unverified, then completeSignIn
 });
-if (consumed.count !== 1) return unauthorized(); // a concurrent request got here first
-return signInByEmail(row.email); // sign-up gate, strip if unverified, then completeSignIn
 ```
 
 In raw SQL the read and the gate collapse into one statement: `DELETE FROM magic_link_token WHERE token_hash = $1 AND expires_at > now() RETURNING email` — proceed only if a row came back. For tokens that must be retained for audit, use `UPDATE … SET consumed_at = now() WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > now()` and check the row count.
@@ -51,6 +54,6 @@ The fix is the same. A challenge or token kept in Redis/KV (`PasskeyChallenge` m
 
 ## Order: check, then consume and write together
 
-Run every check that does not depend on the token — new-password policy, breach check, field shapes, required fields, size limits — and the password hashing before the conditional write; a too-short new password must not burn the reset link. Then put the consume in the **same transaction** as the mutation it authorizes. An *error* rolls both back and leaves the link usable. A *refused proof*, such as an address that changed since issuance, commits the consume and changes nothing else. This is a rule about ordering, not a licence to keep the token alive on failure — a wrong or expired code still counts against the attempt cap and still dies at the ceiling.
+Run every check that does not depend on the token — new-password policy, breach check, field shapes, required fields, size limits — and the password hashing before the conditional write; a too-short new password must not burn the reset link. Then put the consume in the **same transaction** as the mutation it authorizes. For a sign-in that mutation is the new session: lock the user row, consume, then mint (**Signing in with a mailed link or a code** in `SKILL.md`). An *error* rolls both back and leaves the link usable. A *refused proof*, such as an address that changed since issuance, commits the consume and changes nothing else. This is a rule about ordering, not a licence to keep the token alive on failure — a wrong or expired code still counts against the attempt cap and still dies at the ceiling.
 
 A related but distinct rule covers proofs rather than counts: when the thing being recorded is *that a value was verified* — a phone number, a domain, an email — and the verification made an external round trip, the write must also name the value proved — see `references/pitfalls/async-proof-value-binding.md`.

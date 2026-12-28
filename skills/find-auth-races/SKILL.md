@@ -1,0 +1,80 @@
+---
+name: find-auth-races
+description: Find login bugs that reading the code misses, and prove each one against a running app. Use when the user wants to test their login, password reset, session revocation, account ban, magic link, 2FA or refresh-token code for race conditions, for access that outlives a password reset or a ban, or for one-time links that work twice; or asks to "prove", "reproduce" or "model-check" auth bugs.
+---
+
+# Find Auth Races
+
+A login system can be right in every single request and still be wrong when two overlap. A thief signs in with the stolen password; while the server is still hashing it, the owner resets the password and all sessions are deleted; then the thief's session is stored. The owner was told the account is safe.
+
+You find these in three steps: **copy** the flows out of the code, let a program **try every order** in which they can overlap, then **run** the bad orders against the real app and a real database.
+
+**Only what you reproduced is a finding.** The first two steps give candidates. Many are harmless because of code elsewhere, and a report with invented holes costs the reader more than it gives.
+
+`${CLAUDE_SKILL_DIR}` below is this skill's directory.
+
+## Step 1: Map what opens an account
+
+Read the whole repository, not only `auth/`. List:
+
+1. **Everything that opens an account**, and every line that creates one: sessions, refresh tokens, remembered devices, API keys, OAuth codes and grants, passkeys, linked logins, reset and sign-in links, one-time codes, pending 2FA challenges, sessions for support staff, sessions handed to a WebView or CLI. Search for writes to each table, not for function names: the forgotten writer is the usual bug.
+2. **Everything that ends one**: password change, reset, reset by staff, sign out everywhere, disable, delete, credential removal, reuse detection.
+3. **What each request relies on** when it opens something: the password hash it compared, the link, the session of the caller.
+4. **Where access is checked on use.** If every request reads the user row and refuses a disabled one, a leftover session of a disabled user does nothing, until somebody enables the account again.
+
+Then write the map as `auth-flows.json`, outside the repository unless the user wants to keep it. Read [references/flow-map.md](references/flow-map.md) first; it has the steps, an example, and the translations that are easy to get wrong. Copy what the code **does**, statement by statement, with `@ file:line`. An ORM call without an explicit transaction is its own transaction.
+
+`ends` is not copied from the code. It says what the request **should** end. Ask the user where that is a product decision (does a password change end API keys?); otherwise take the strict answer for a reset and say so in the report.
+
+## Step 2: Try every order
+
+```bash
+node ${CLAUDE_SKILL_DIR}/scripts/check-flows.mjs auth-flows.json --requests 3
+```
+
+It needs only Node 18. Without `--requests 3` it tries pairs only: faster, for while you correct the map. For each problem it prints the shortest order of statements that leads there. Fix the map when it says a step makes no sense, and compare every printed line with the code once more: a wrong line gives a wrong candidate, a missing lock gives a false alarm, and a lock that is not in the code hides a bug.
+
+It covers PostgreSQL at READ COMMITTED (the default), and Redis-like stores through `"kv": true`. For MySQL, SQLite or another isolation level, use its output only as a list of what to try.
+
+It cannot see everything. Also look for these by hand:
+
+| Look for | Goes wrong as |
+|---|---|
+| `count` or `select attempts`, then `update attempts + 1` | More guesses at a code than the limit allows |
+| "Is there already a user / a passkey / another login method?", then a write | Two accounts for one address; the last login method removed twice |
+| Slow work between check and write (password hashing, a breach lookup, sending mail) | The overlap is not milliseconds but the length of that work |
+| Mail or a queue job sent before the commit | A link that works although the request failed |
+| Cached sessions, JWT access tokens | A revoked session that works until the cache or token expires; say how long |
+| A read replica behind the session check | The same, for as long as the replica lags |
+
+## Step 3: Reproduce
+
+Read [references/reproduce.md](references/reproduce.md). In short: start the app against a throwaway database, install `scripts/gates.sql` there, stop one request at the statement from the trace, run the other request to its end, let the first one go, then **try to use the access** over HTTP. The app is not changed, so this works for any language.
+
+- **Ask before you start anything** outside a local throwaway setup. Never run this against production, staging that others use, or a database with real users.
+- **Judge by use, not by rows.** A session row that every endpoint refuses is not a finding. If the account can be enabled again, try that too: the old session may work once more.
+- **Write each test as what should hold**, so a failing test is the proof and the same test guards the fix. Tell the user so, or red tests look like a broken check.
+- **Run controls.** Without the overlap, the old password must fail after the reset, and a normal sign-in must work. Otherwise the test proves nothing.
+- **A candidate that does not reproduce** gets one more look at the map. Then report it as ruled out, with the line of code that saves it.
+- **No way to run the app?** Say so. Report the candidates as unconfirmed, apart from the findings.
+
+## Step 4: Report
+
+Sort by what an attacker gets. For each finding: what the attacker does and gains, in one or two plain sentences; the order of events; `file:line` of the statement that has to change; the test that shows it and its output; how wide the window is, measured where you can: run the pair many times without gates and count ([how](references/reproduce.md#how-wide-is-the-window)). State what they need first: a finding that needs the current password or an open session is less than one that needs nothing, but surviving a reset is the reason resets exist.
+
+Then, briefly: candidates ruled out and why, what was not covered, and which `ends` you assumed.
+
+## Step 5: Fix, if asked
+
+Most of these have one cause and one cure: **every write that opens the account and every write that ends access takes the same row lock first, and checks again under it.**
+
+1. In one transaction, lock the user row before any other row: `SELECT … FROM users WHERE id = $1 FOR NO KEY UPDATE`.
+2. Under that lock, read again what the request relies on: the same password hash, the link still unused, the device or session still there, the account not disabled. Refuse if not. The check before the lock does not count.
+3. Then write, and commit. A reset stores the password and deletes everything in the same transaction.
+4. Spend one-time things with one conditional statement (`DELETE … RETURNING`, or `UPDATE … WHERE used_at IS NULL`) and stop when it matches no row.
+5. Do slow work such as password hashing before the transaction, never while holding the lock.
+6. For sessions in Redis or a JWT, no database lock helps by itself: store a version on the user row, copy it into the session, and compare it on every use.
+
+Always lock in the same order, or the cure is a deadlock. Update the map, run step 2 again until it finds nothing you have not explained, and keep the reproductions as regression tests: they must fail without the fix.
+
+If they are installed, the `create-auth` skill has these flows written out for several stacks, and `security-best-practice` covers what goes wrong in a single request: password storage, cookies, OAuth checks, enumeration.

@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 # hide_parameters: a SQLAlchemy error otherwise prints the bound values, which here are
 # password and token hashes, into whatever log catches the traceback
-engine = create_async_engine(os.environ["DATABASE_URL"], hide_parameters=True)
+# isolation_level: pinned, because the database's default may be stricter. At REPEATABLE READ a
+# password reset that waited for a sign-in does not see the session it inserted, and leaves it
+# alive
+engine = create_async_engine(
+    os.environ["DATABASE_URL"], hide_parameters=True, isolation_level="READ COMMITTED"
+)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -394,7 +399,12 @@ async def mail_token_if_registered(email: str, purpose: str, duration: timedelta
     # account. The request's own db session is closed by then; open a new one.
     try:
         async with SessionLocal() as db:
-            result = await db.execute(select(User).where(User.email == email))
+            # Locks the user row, like lock_user below. Without that, two overlapping requests
+            # each miss the other's token and leave two working links, and a request can
+            # deadlock with a reset.
+            result = await db.execute(
+                select(User).where(User.email == email).with_for_update(key_share=True)
+            )
             user = result.scalar_one_or_none()
             if not user or (purpose == "verify-email" and user.email_verified):
                 return

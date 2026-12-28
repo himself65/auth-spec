@@ -287,16 +287,17 @@ func serverError(w http.ResponseWriter, op string, err error) {
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
-// execer is satisfied by both *sql.DB and *sql.Tx, so a token can be issued on
-// its own connection or inside sign-up's transaction.
-type execer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
 // issueVerificationToken drops the user's outstanding tokens for this purpose,
 // stores a fresh one by hash, and returns the raw value for the emailed link.
-func issueVerificationToken(ctx context.Context, db execer, userID, purpose, email string, ttl time.Duration) (string, error) {
-	if _, err := db.ExecContext(ctx,
+// It locks the user row first: without that, two overlapping requests each miss the
+// other's token and leave two working links, and a request can deadlock with a reset.
+func issueVerificationToken(ctx context.Context, tx *sql.Tx, userID, purpose, email string, ttl time.Duration) (string, error) {
+	if _, err := tx.ExecContext(ctx,
+		"SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE", userID,
+	); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx,
 		"DELETE FROM verification_tokens WHERE user_id = $1 AND purpose = $2",
 		userID, purpose,
 	); err != nil {
@@ -305,13 +306,34 @@ func issueVerificationToken(ctx context.Context, db execer, userID, purpose, ema
 
 	raw := generateToken()
 	now := time.Now()
-	if _, err := db.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO verification_tokens (id, user_id, purpose, email, token_hash, expires_at, consumed_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)",
 		uuid.New().String(), userID, purpose, email, hashToken(raw), now.Add(ttl), now,
 	); err != nil {
 		return "", err
 	}
 	return raw, nil
+}
+
+// readCommitted is for every transaction in this file. It is pinned because the database's
+// default may be stricter: at REPEATABLE READ a password reset that waited for a sign-in does
+// not see the session it inserted, and leaves it alive.
+var readCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+
+// reissueVerificationToken is issueVerificationToken in a transaction of its own. The mail
+// must wait until this has returned, so that the link it carries is already committed.
+func (h *AuthHandler) reissueVerificationToken(ctx context.Context, userID, purpose, email string, ttl time.Duration) (string, error) {
+	tx, err := h.db.BeginTx(ctx, readCommitted)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	raw, err := issueVerificationToken(ctx, tx, userID, purpose, email, ttl)
+	if err != nil {
+		return "", err
+	}
+	return raw, tx.Commit()
 }
 
 // lockTokenOwner locks the user row a verification token belongs to, and returns
@@ -400,9 +422,10 @@ const (
 func (h *AuthHandler) createSession(r *http.Request, tx *sql.Tx, userID string) (string, error) {
 	token := generateToken()
 	now := time.Now()
+	// PostgreSQL rejects text that is not valid UTF-8, and the client chooses the User-Agent
 	_, err := tx.ExecContext(r.Context(),
 		"INSERT INTO sessions (id, user_id, token_hash, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
-		uuid.New().String(), userID, hashToken(token), now.Add(sessionDuration), h.clientIP(r), r.UserAgent(), now,
+		uuid.New().String(), userID, hashToken(token), now.Add(sessionDuration), h.clientIP(r), strings.ToValidUTF8(r.UserAgent(), ""), now,
 	)
 	return token, err
 }
@@ -418,7 +441,7 @@ var errSignInRefused = errors.New("sign-in refused")
 // by the next method somebody adds. verifiedHash is the stored hash the password was just
 // checked against; other methods pass "".
 func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHash string) (User, string, error) {
-	tx, err := h.db.BeginTx(r.Context(), nil)
+	tx, err := h.db.BeginTx(r.Context(), readCommitted)
 	if err != nil {
 		return User{}, "", err
 	}
@@ -529,7 +552,7 @@ func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 // transaction and returns the raw token. A user row that committed without its credential
 // would hold the address: every retry is answered as a duplicate and nobody can sign in.
 func (h *AuthHandler) createUser(ctx context.Context, req SignUpRequest, passwordHash string) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	tx, err := h.db.BeginTx(ctx, readCommitted)
 	if err != nil {
 		return "", err
 	}
@@ -687,7 +710,7 @@ func (h *AuthHandler) SendVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		raw, err := issueVerificationToken(ctx, h.db, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
+		raw, err := h.reissueVerificationToken(ctx, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
 		if err != nil {
 			return err
 		}
@@ -712,7 +735,7 @@ func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request)
 
 	// One transaction: if the second write failed on its own, or the client hung up between
 	// the two, the link would be spent with the address still unconfirmed.
-	tx, err := h.db.BeginTx(r.Context(), nil)
+	tx, err := h.db.BeginTx(r.Context(), readCommitted)
 	if err != nil {
 		serverError(w, "verify-email: begin", err)
 		return
@@ -800,7 +823,7 @@ func (h *AuthHandler) RequestPasswordReset(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return err
 		}
-		raw, err := issueVerificationToken(ctx, h.db, userID, purposePasswordReset, req.Email, passwordResetTokenDuration)
+		raw, err := h.reissueVerificationToken(ctx, userID, purposePasswordReset, req.Email, passwordResetTokenDuration)
 		if err != nil {
 			return err
 		}
@@ -880,7 +903,7 @@ var errProofRefused = errors.New("reset token refused")
 // the old password, the old sessions and a link that still works, never a new password
 // next to the attacker's live session.
 func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash string) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
+	tx, err := h.db.BeginTx(ctx, readCommitted)
 	if err != nil {
 		return "", err
 	}

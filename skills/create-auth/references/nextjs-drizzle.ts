@@ -293,6 +293,7 @@ export async function hashToken(token: string): Promise<string> {
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { verificationTokens } from "@/lib/schema";
+import { lockUser, type Tx } from "@/lib/session";
 import { hashToken, newToken } from "@/lib/token";
 
 export type VerificationPurpose = "verify-email" | "password-reset";
@@ -300,15 +301,12 @@ export type VerificationPurpose = "verify-email" | "password-reset";
 const VERIFY_EMAIL_TTL_MS = 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
 
-// Either `db` or the handle `db.transaction()` passes its callback. They are
-// distinct types in drizzle, so accept both — sign-up issues a token inside its
-// own transaction, while the standalone routes call these helpers on `db`.
-type Executor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
-
 // Drops the user's outstanding tokens of this purpose, then mints one. Returns the raw
-// token — the caller puts it in the link and nowhere else.
+// token — the caller puts it in the link and nowhere else. It takes a transaction: without
+// the lock, two overlapping requests each miss the other's token and leave two working
+// links, and a request can deadlock with a reset.
 export async function issueVerificationToken(
-  tx: Executor,
+  tx: Tx,
   purpose: VerificationPurpose,
   userId: string,
   email: string
@@ -317,6 +315,7 @@ export async function issueVerificationToken(
   const ttlMs =
     purpose === "verify-email" ? VERIFY_EMAIL_TTL_MS : PASSWORD_RESET_TTL_MS;
 
+  await lockUser(tx, userId);
   await tx
     .delete(verificationTokens)
     .where(
@@ -367,7 +366,7 @@ export async function findLiveTokenUserId(
 // The row that comes back is the proof: whose it is, and which address it was
 // issued for.
 export async function consumeVerificationToken(
-  tx: Executor,
+  tx: Tx,
   purpose: VerificationPurpose,
   tokenHash: string
 ): Promise<{ userId: string; email: string } | null> {
@@ -392,7 +391,15 @@ import type { ClientInfo } from "@/lib/http";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// Use this for every transaction. The level is pinned because the database's default may be
+// stricter: at REPEATABLE READ a password reset that waited for a sign-in does not see the session
+// it inserted, and leaves it alive. `db` must be built on a pg Pool. With a single Client all
+// requests share one connection, and none of the row locks below keeps them apart.
+export function inTransaction<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(work, { isolationLevel: "read committed" });
+}
 
 // Every transaction that changes an existing user's credentials, tokens or sessions starts by
 // locking the user row, here or with FOR SHARE in completeSignIn. One common first lock makes them
@@ -450,7 +457,7 @@ export async function completeSignIn(
   method: SignInMethod,
   client: ClientInfo
 ): Promise<SignedIn | null> {
-  return db.transaction(async (tx) => {
+  return inTransaction(async (tx) => {
     // Lock the user row before the credential row, the same order the reset takes them in
     const [user] = await tx
       .select()
@@ -535,7 +542,7 @@ export const POST = handle(async (request) => {
   try {
     // One transaction: a user row stored without its credential would hold the address while
     // nobody can sign in to it, and every retry would look like a duplicate
-    verifyToken = await db.transaction(async (tx) => {
+    verifyToken = await inTransaction(async (tx) => {
       await tx.insert(users).values({
         id: userId,
         email,
@@ -570,7 +577,7 @@ export const POST = handle(async (request) => {
 
 // --- app/api/auth/sign-in/route.ts ---
 import { compare, hashSync } from "bcryptjs";
-import { completeSignIn, lockUser } from "@/lib/session";
+import { completeSignIn, inTransaction, lockUser } from "@/lib/session";
 
 type SignInBody = { email: unknown; password: unknown };
 
@@ -698,11 +705,8 @@ export const POST = handle(async (request) => {
 
   if (user.length > 0) {
     inBackground("verification mail", async () => {
-      const token = await issueVerificationToken(
-        db,
-        "verify-email",
-        user[0].id,
-        email
+      const token = await inTransaction((tx) =>
+        issueVerificationToken(tx, "verify-email", user[0].id, email)
       );
       await sendVerifyEmailLink(email, token);
     });
@@ -736,7 +740,7 @@ export const POST = handle(async (request) => {
     );
   }
 
-  const verified = await db.transaction(async (tx) => {
+  const verified = await inTransaction(async (tx) => {
     // Before the token, or a reset that holds this user and is deleting this token
     // deadlocks with us
     await lockUser(tx, userId);
@@ -794,11 +798,8 @@ export const POST = handle(async (request) => {
 
   if (user.length > 0) {
     inBackground("password reset mail", async () => {
-      const token = await issueVerificationToken(
-        db,
-        "password-reset",
-        user[0].id,
-        email
+      const token = await inTransaction((tx) =>
+        issueVerificationToken(tx, "password-reset", user[0].id, email)
       );
       await sendPasswordResetLink(email, token);
     });
@@ -842,7 +843,7 @@ export const POST = handle(async (request) => {
   // One transaction: an error leaves the old password, the old sessions and a usable
   // link, never a new password with the attacker's session still alive. A refused
   // proof returns instead of throwing, so the consume stands.
-  const resetEmail = await db.transaction(async (tx) => {
+  const resetEmail = await inTransaction(async (tx) => {
     // First, whatever the user signs in with: completeSignIn locks this row for every
     // method, so a sign-in in progress either commits its session before the delete
     // below or starts after us

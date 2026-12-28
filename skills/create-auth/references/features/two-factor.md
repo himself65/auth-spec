@@ -52,7 +52,7 @@ Add to **Session** table:
 - Same three gates as `/enable` — this is the leg that sets `enabled = true`
 - Body: `{ code }` (6-digit TOTP code)
 - Verify TOTP code against stored secret (allow ±1 time step window)
-- If valid: enable and spend the code's step `s` in one write that names the secret you checked — `UPDATE two_factor SET enabled = true, last_used_step = $s WHERE user_id = $1 AND secret = $2 AND enabled = false AND (last_used_step IS NULL OR last_used_step < $s)` — and in the same transaction delete the user's other sessions (they were opened without the factor; the current one stays). Then return 200 and email the user. No row changed: the enrolment was replaced or already completed, return 409
+- If valid: enable and spend the code's step `s` in one write that names the secret you checked — `UPDATE two_factor SET enabled = true, last_used_step = $s WHERE user_id = $1 AND secret = $2 AND enabled = false AND (last_used_step IS NULL OR last_used_step < $s)` — in one transaction that first locks the user row and re-reads the calling session (gone means a password reset ended it: refuse), and that also deletes the user's other sessions (they were opened without the factor; the current one stays). Then return 200 and email the user. No row changed: the enrolment was replaced or already completed, return 409
 - Do not bump `authenticatedAt` here: a code from the factor being enrolled says nothing about who is enrolling it
 - If invalid: return 401
 

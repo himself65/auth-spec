@@ -94,7 +94,7 @@ Server must:
    - **User verification (UV) flag is set** — pass the library's option explicitly (`requireUserVerification: true` or equivalent)
    - Extract public key, credential ID, counter, device type, backed-up flag
 3. Check credential ID is not already registered (prevent duplicate)
-4. Store new Passkey record with all extracted fields
+4. In one transaction, lock the user row, re-read the calling session and refuse if it is gone (a password reset may have ended it since the check above), then store the new Passkey record with all extracted fields
 5. Email the user that a passkey was added, and return passkey metadata (never return the public key to the client)
 
 ### POST /api/auth/passkey/authenticate/options
