@@ -30,15 +30,19 @@ Planted   == <<"planted", 0>>   \* a passkey or linked login enrolled before the
 Epoch     == <<"epoch", 0>>     \* not a table: which reset came last, so the invariants can tell
 Tok(n)    == <<"tok", n>>       \* verification_tokens, magic links
 Ses(n)    == <<"ses", n>>       \* sessions; a pending 2FA challenge is one too
+Dev(n)    == <<"dev", n>>       \* trusted devices, which skip the second factor
 
 VerifyTok == Tok(0)
 ResetTok  == Tok(-1)
 MagicTok  == Tok(-2)
+ChangeTok == Tok(-3)
 OldSes    == Ses(0)
 OldChal   == Ses(-1)
 
-Rows == {User, Acct, Planted, Epoch, VerifyTok, ResetTok, MagicTok, OldSes, OldChal}
-        \cup {Tok(p) : p \in P} \cup {Ses(p) : p \in P}
+OldDev    == Dev(0)
+
+Rows == {User, Acct, Planted, Epoch, VerifyTok, ResetTok, MagicTok, ChangeTok, OldSes, OldChal, OldDev}
+        \cup {Tok(p) : p \in P} \cup {Ses(p) : p \in P} \cup {Dev(p) : p \in P}
 
 ----------------------------------------------------------------------------
 VARIABLES
@@ -62,8 +66,7 @@ View(p) == [r \in Rows |-> IF r \in DOMAIN ws[p] THEN ws[p][r] ELSE db[r]]
 (* Row locks. KS = FOR KEY SHARE (every foreign-key check takes it on the  *)
 (* user row), S = FOR SHARE, NKU = FOR NO KEY UPDATE (an UPDATE that       *)
 (* leaves the key alone), U = FOR UPDATE (a DELETE, or an UPDATE of any    *)
-(* column with a unique index, such as users.email; no program here does   *)
-(* that to the user row).                                                  *)
+(* column with a unique index: "move address" writes users.email).         *)
 
 Conflicts(a, b) ==
   \/ a = "U" \/ b = "U"
@@ -73,8 +76,11 @@ Conflicts(a, b) ==
 (* Only holders block. PostgreSQL also queues a request behind an earlier  *)
 (* waiter. Letting it pass only adds behaviours, except that a deadlock    *)
 (* through the queue is missed. That takes a request that wants the user   *)
-(* row while it holds another row, or a U on the user row. Neither occurs  *)
-(* here; look again before adding change-email or account deletion.        *)
+(* row while it holds another row, or a U on the user row. The first does  *)
+(* not occur here. "move address" is the second, and it already holds NKU: *)
+(* only a KS can be in its way, and in the design whoever has one holds a  *)
+(* stronger lock too, so cannot be there. Look again before adding account *)
+(* deletion.                                                               *)
 Blockers(p, r, mode) ==
   {q \in P \ {p} : \E l \in lk : l[1] = r /\ l[2] = q /\ Conflicts(l[3], mode)}
 
@@ -99,7 +105,8 @@ Commit      == [sql |-> "commit", name |-> "", mode |-> "", zero |-> ""]
 
 Has(f) == f \in Faults
 
-Mint == Scan("mint", "KS", "refuse")
+Mint  == Scan("mint", "KS", "refuse")
+Trust == Scan("trust device", "KS", "refuse")      \* "remember this device" was ticked
 
 (* A proof of the address outranks whatever the row held before it.        *)
 Claim ==
@@ -115,7 +122,8 @@ ResetWrites ==
   Claim \o << Scan("write new hash", "NKU", "ok") >>
 ResetRevokes ==
   << Scan("delete sessions", "U", "ok"),
-     Scan("delete tokens",   "U", "ok") >>
+     Scan("delete tokens",   "U", "ok"),
+     Scan("delete devices",  "U", "ok") >>
 
 Issue(purpose) ==
   IF Has("issue-without-transaction")
@@ -146,7 +154,8 @@ Program(k) ==
                  Scan("lock active user",  "S", "refuse"),
                  Mint, Commit >>
          ELSE << Read("challenge"), Begin >> \o LockActive("S")
-              \o << Scan("consume challenge", "U", "refuse"), Mint, Commit >>
+              \o << Scan("consume challenge", "U", "refuse"), Mint >>
+              \o (IF Has("trust-after-commit") THEN << Commit, Trust >> ELSE << Trust, Commit >>)
     [] k = "magic-link" ->
          (IF Has("magic-link-consumed-early")
           THEN << Scan("consume magic link", "U", "refuse"), Begin >> \o LockActive("NKU")
@@ -181,15 +190,31 @@ Program(k) ==
     [] k = "send-verify" -> Issue("verify")
     [] k = "send-reset"  -> Issue("reset")
     [] k = "send-magic"  -> Issue("magic")
+    [] k = "send-change" ->       \* the caller asks to move the account to another address
+         << Read("own session"), Begin, Scan("lock user", "NKU", "refuse") >>
+         \o (IF Has("change-link-without-session-check") THEN << >>
+             ELSE << Scan("own session is live", "S", "refuse") >>)
+         \o << Scan("delete old links", "U", "ok"), Scan("insert link", "KS", "refuse"), Commit >>
+    [] k = "change-email" ->
+         << Read("change token"), Begin, Scan("lock user", "NKU", "refuse"),
+            Scan("consume token", "NKU", "refuse"), Scan("move address", "U", "refuse"),
+            Scan("delete sessions", "U", "ok"), Scan("delete tokens", "U", "ok"), Commit >>
+    [] k = "change-password" ->
+         << Read("own session"), Begin, Scan("lock user", "NKU", "refuse") >>
+         \o (IF Has("change-password-without-recheck") THEN << >>
+             ELSE << Scan("hash is unchanged", "S", "refuse"), Scan("own session is live", "S", "refuse") >>)
+         \o << Scan("write new hash", "NKU", "ok"), Scan("delete other sessions", "U", "ok"),
+               Scan("delete tokens", "U", "ok"), Scan("delete devices", "U", "ok"), Commit >>
 
 Purpose(k) ==
   CASE k \in {"send-verify", "verify-email"} -> "verify"
     [] k \in {"send-reset", "reset"}         -> "reset"
     [] k \in {"send-magic", "magic-link"}    -> "magic"
+    [] k \in {"send-change", "change-email"} -> "change"
     [] OTHER                                 -> "none"
 
 (* Requests that redeem a link from the mailbox.                           *)
-Redeems(k) == k \in {"verify-email", "reset", "magic-link"}
+Redeems(k) == k \in {"verify-email", "reset", "magic-link", "change-email"}
 
 Stmt(p) == Program(kind[p])[pc[p]]
 
@@ -205,12 +230,18 @@ Live(v, r, purpose) ==
 
 IsTok(r) == r[1] = "tok"
 IsSes(r) == r[1] = "ses"
+IsDev(r) == r[1] = "dev"
+
+(* A link proves one address. It acts only on a user who still has it.     *)
+SameAddress(v, t) == t = None \/ v[t] = None \/ v[t].addr = v[User].addr \/ Has("redeem-ignores-address")
 
 Match(p, name, v) ==
   LET k == kind[p]
       t == loc[p].link
-  IN CASE name \in {"lock user", "mint", "insert link"} -> {User}
-       [] name = "lock active user" -> IF v[User].banned THEN {} ELSE {User}
+  IN CASE name \in {"mint", "insert link", "trust device", "move address"} -> {User}
+       [] name = "lock user" -> IF SameAddress(v, t) THEN {User} ELSE {}
+       [] name = "lock active user" -> IF v[User].banned \/ ~SameAddress(v, t) THEN {} ELSE {User}
+       [] name = "own session is live" -> IF v[OldSes] # None THEN {OldSes} ELSE {}
        [] name = "hash is unchanged" ->
             IF v[Acct] # None /\ v[Acct].hash = loc[p].epoch THEN {Acct} ELSE {}
        [] name \in {"consume token", "consume magic link"} ->
@@ -229,6 +260,9 @@ Match(p, name, v) ==
        [] name = "write new hash" -> IF v[Acct] # None THEN {Acct} ELSE {User}
        [] name = "set banned" -> {User}
        [] name = "delete sessions" -> {r \in Rows : IsSes(r) /\ v[r] # None}
+       [] name = "delete other sessions" -> {r \in Rows : IsSes(r) /\ v[r] # None /\ r # OldSes}
+       [] name = "delete devices" ->
+            {r \in Rows : IsDev(r) /\ v[r] # None /\ ~Has("reset-spares-devices")}
        [] name = "delete tokens" ->
             {r \in Rows : /\ IsTok(r) /\ v[r] # None /\ v[r].live
                           /\ ~Has("reset-deletes-no-links")
@@ -249,14 +283,22 @@ Writes(p, name, hit, v) ==
        [] name = "mark verified" -> User :> [v[User] EXCEPT !.verified = TRUE]
        [] name = "claim unverified user" ->
             IF hit = {} THEN << >> ELSE User :> [v[User] EXCEPT !.verified = TRUE, !.claimed = TRUE]
-       [] name = "write new hash" -> Acct :> [hash |-> p] @@ Epoch :> [last |-> p]
+       [] name = "write new hash" ->
+            Acct :> [hash |-> p] @@ Epoch :> [last |-> p, earned |-> loc[p].epoch = v[Epoch].last]
+       [] name = "delete other sessions" ->
+            \* The caller's own session stays, and now rests on the new password.
+            [r \in hit |-> None] @@ (IF v[OldSes] = None THEN << >> ELSE OldSes :> [v[OldSes] EXCEPT !.epoch = p])
+       [] name = "trust device" -> Dev(p) :> [epoch |-> loc[p].epoch]
+       [] name = "move address" -> User :> [v[User] EXCEPT !.addr = p, !.verified = TRUE]
        [] name = "set banned" -> User :> [v[User] EXCEPT !.banned = TRUE]
        [] name = "insert link" ->
             \* Anyone may ask for a link and it goes to the mailbox, so it is as old as the
-            \* moment it is stored, not as the moment somebody asked for it.
-            Tok(p) :> [purpose |-> Purpose(k), live |-> TRUE, epoch |-> v[Epoch].last]
+            \* moment it is stored, not as the moment somebody asked for it. Not so a link that
+            \* moves the account: it goes where the caller says, so it is as old as their session.
+            Tok(p) :> [purpose |-> Purpose(k), live |-> TRUE, addr |-> loc[p].addr,
+                       epoch |-> IF k = "send-change" THEN loc[p].epoch ELSE v[Epoch].last]
        [] name \in {"strip credentials", "strip sessions", "consume challenge", "delete sessions",
-                    "delete own session", "delete tokens", "delete old links"} -> [r \in hit |-> None]
+                    "delete own session", "delete tokens", "delete old links", "delete devices"} -> [r \in hit |-> None]
        [] OTHER -> << >>
 
 (* Plain SELECTs: no lock, one atomic look. TRUE means go on. Each one     *)
@@ -267,35 +309,41 @@ ReadOk(p, name) ==
     [] name = "challenge" -> db[OldChal] # None
     [] name \in {"reset token", "magic link"} -> Live(db, loc[p].link, Purpose(kind[p]))
     [] name = "verify token" -> Live(db, loc[p].link, "verify")
+    [] name = "change token" -> Live(db, loc[p].link, "change")
+    [] name = "own session" -> db[User].verified /\ db[OldSes] # None /\ db[Acct] # None
     [] name = "user for verify" -> ~db[User].verified
     [] OTHER -> TRUE
 
 ReadEpoch(p, name) ==
   CASE name = "challenge" -> db[OldChal].epoch
-    [] name = "magic link" -> db[loc[p].link].epoch
+    [] name \in {"magic link", "reset token"} -> db[loc[p].link].epoch
+    [] name = "own session" -> db[OldSes].epoch
     [] name = "password hash" -> db[Acct].hash
     [] OTHER -> 0
 
 ----------------------------------------------------------------------------
-NoLoc  == [link |-> None, epoch |-> 0, claimed |-> FALSE]
+NoLoc  == [link |-> None, epoch |-> 0, addr |-> 0, claimed |-> FALSE, astray |-> FALSE]
 NoScan == [on |-> FALSE, todo |-> {}, hit |-> {}, wait |-> None]
 
-Order(k) == CHOOSE i \in 1..10 :
+Order(k) == CHOOSE i \in 1..13 :
   k = <<"sign-in", "2fa-challenge", "magic-link", "verify-email", "reset",
-        "ban", "sign-out", "send-verify", "send-reset", "send-magic">>[i]
+        "ban", "sign-out", "send-verify", "send-reset", "send-magic",
+        "send-change", "change-email", "change-password">>[i]
 
 Init ==
   \E verified, twofa, password \in BOOLEAN :
     /\ twofa => verified
     /\ ~password => verified       \* a user who has only ever used links
     /\ db = [r \in Rows |->
-               CASE r = User -> [verified |-> verified, banned |-> FALSE, twofa |-> twofa, claimed |-> FALSE]
+               CASE r = User -> [verified |-> verified, banned |-> FALSE, twofa |-> twofa, claimed |-> FALSE, addr |-> 0]
                  [] r = Acct /\ password -> [hash |-> 0]
-                 [] r = Epoch -> [last |-> 0]
+                 [] r = Epoch -> [last |-> 0, earned |-> TRUE]
                  [] r = Planted /\ ~verified -> [planted |-> TRUE]
-                 [] r = VerifyTok /\ ~verified -> [purpose |-> "verify", live |-> TRUE, epoch |-> 0]
-                 [] r = ResetTok -> [purpose |-> "reset", live |-> TRUE, epoch |-> 0]
-                 [] r = MagicTok -> [purpose |-> "magic", live |-> TRUE, epoch |-> 0]
+                 [] r = VerifyTok /\ ~verified -> [purpose |-> "verify", live |-> TRUE, epoch |-> 0, addr |-> 0]
+                 [] r = ResetTok -> [purpose |-> "reset", live |-> TRUE, epoch |-> 0, addr |-> 0]
+                 [] r = MagicTok -> [purpose |-> "magic", live |-> TRUE, epoch |-> 0, addr |-> 0]
+                 [] r = ChangeTok /\ verified -> [purpose |-> "change", live |-> TRUE, epoch |-> 0, addr |-> 0]
+                 [] r = OldDev /\ twofa -> [epoch |-> 0]
                  [] r = OldSes -> [full |-> TRUE, epoch |-> 0]
                  [] r = OldChal /\ twofa -> [full |-> FALSE, epoch |-> 0]
                  [] OTHER -> None]
@@ -312,11 +360,11 @@ Init ==
 
 Unlocked(p) == {l \in lk : l[2] # p}
 
-(* p's request is over. link stays, for LinkUsedOnce.                      *)
+(* p's request is over. What the invariants ask about stays.               *)
 Finish(p, how) ==
   /\ pc' = [pc EXCEPT ![p] = -1]
   /\ res' = [res EXCEPT ![p] = how]
-  /\ loc' = [loc EXCEPT ![p] = [NoLoc EXCEPT !.link = loc[p].link]]
+  /\ loc' = [loc EXCEPT ![p] = [NoLoc EXCEPT !.link = loc[p].link, !.astray = loc[p].astray]]
   /\ scan' = [scan EXCEPT ![p] = NoScan]
   /\ intx' = [intx EXCEPT ![p] = FALSE]
   /\ ws' = [ws EXCEPT ![p] = << >>]
@@ -344,7 +392,7 @@ Start(p) ==
 DoRead(p) ==
   /\ pc[p] > 0 /\ Stmt(p).sql = "read"
   /\ IF ReadOk(p, Stmt(p).name)
-     THEN /\ loc' = [loc EXCEPT ![p].epoch = ReadEpoch(p, Stmt(p).name)]
+     THEN /\ loc' = [loc EXCEPT ![p].epoch = ReadEpoch(p, Stmt(p).name), ![p].addr = db[User].addr]
           /\ pc' = [pc EXCEPT ![p] = @ + 1]
           /\ UNCHANGED <<db, ws, lk, kind, scan, intx, res, mailed>>
      ELSE Rollback(p, "refused")
@@ -358,7 +406,13 @@ DoBegin(p) ==
 DoCommit(p) ==
   /\ pc[p] > 0 /\ Stmt(p).sql = "commit"
   /\ Publish(p, ws[p])
-  /\ Finish(p, "ok")
+  /\ IF Last(p)
+     THEN Finish(p, "ok")
+     ELSE /\ pc' = [pc EXCEPT ![p] = @ + 1]
+          /\ intx' = [intx EXCEPT ![p] = FALSE]
+          /\ ws' = [ws EXCEPT ![p] = << >>]
+          /\ lk' = Unlocked(p)
+          /\ UNCHANGED <<scan, loc, res>>
   /\ UNCHANGED kind
 
 (* The statement has all its locks: apply it. Outside a transaction it     *)
@@ -366,7 +420,11 @@ DoCommit(p) ==
 Complete(p, hit, locks) ==
   LET s == Stmt(p)
       w == Writes(p, s.name, hit, View(p)) @@ ws[p]
-      epoch == IF s.name = "consume magic link" THEN View(p)[loc[p].link].epoch ELSE loc[p].epoch
+      epoch == CASE s.name = "consume magic link" /\ hit # {} -> View(p)[loc[p].link].epoch
+                 [] s.name = "own session is live" /\ hit # {} -> View(p)[OldSes].epoch
+                 [] OTHER -> loc[p].epoch
+      astray == loc[p].astray \/ (/\ s.name \in {"consume token", "consume magic link"} /\ hit # {}
+                                  /\ View(p)[loc[p].link].addr # View(p)[User].addr)
   IN IF hit = {} /\ s.zero = "refuse"
      THEN Rollback(p, "refused")
      ELSE IF intx[p]
@@ -374,7 +432,7 @@ Complete(p, hit, locks) ==
           /\ lk' = locks
           /\ scan' = [scan EXCEPT ![p] = NoScan]
           /\ pc' = [pc EXCEPT ![p] = @ + 1]
-          /\ loc' = [loc EXCEPT ![p].epoch = epoch,
+          /\ loc' = [loc EXCEPT ![p].epoch = epoch, ![p].astray = astray,
                                 ![p].claimed = @ \/ (s.name = "claim unverified user" /\ hit # {})]
           /\ UNCHANGED <<db, kind, intx, res, mailed>>
      ELSE /\ Publish(p, w)
@@ -383,7 +441,7 @@ Complete(p, hit, locks) ==
              ELSE /\ lk' = Unlocked(p)
                   /\ scan' = [scan EXCEPT ![p] = NoScan]
                   /\ pc' = [pc EXCEPT ![p] = @ + 1]
-                  /\ loc' = [loc EXCEPT ![p].epoch = epoch]
+                  /\ loc' = [loc EXCEPT ![p].epoch = epoch, ![p].astray = astray]
                   /\ UNCHANGED <<ws, intx, res>>
           /\ UNCHANGED kind
 
@@ -423,8 +481,9 @@ Next == \E p \in P : \/ Start(p) \/ DoRead(p) \/ DoBegin(p) \/ DoCommit(p)
 
 Spec == Init /\ [][Next]_vars
 
-(* For compare.mjs: leave out users whose address is not proven yet.       *)
-AlreadyVerified == db[User].verified
+(* For compare.mjs: exactly these requests, for a user with a proven       *)
+(* address.                                                                *)
+JustThese == db[User].verified /\ {kind[p] : p \in P} = Kinds
 
 ----------------------------------------------------------------------------
 (* What must hold in every reachable state.                                *)
@@ -432,12 +491,24 @@ AlreadyVerified == db[User].verified
 Sessions == {r \in Rows : IsSes(r) /\ db[r] # None}
 Links    == {r \in Rows : IsTok(r) /\ db[r] # None /\ db[r].live}
 
-(* A reset ends every session, and none appears later on the strength of   *)
-(* the old password, an old challenge or an old link.                      *)
+(* A new password, by reset or by the owner's change, ends every session   *)
+(* but the one that made the change, and none appears later on the         *)
+(* strength of the old password, an old challenge or an old link.          *)
 NoSessionSurvivesReset == \A s \in Sessions : db[s].epoch = db[Epoch].last
 
 (* The same for every link that could still open or change the account.    *)
 NoLinkSurvivesReset == \A t \in Links : db[t].epoch = db[Epoch].last
+
+(* A device trusted before the reset would skip the second factor after it.*)
+NoDeviceSurvivesReset ==
+  \A r \in Rows : (IsDev(r) /\ db[r] # None) => db[r].epoch = db[Epoch].last
+
+(* No new password on the strength of a session or link that a password    *)
+(* change before it had ended.                                             *)
+NewPasswordIsEarned == db[Epoch].earned
+
+(* The old mailbox opens nothing once the account has moved.               *)
+OldAddressIsPowerless == \A p \in P : res[p] = "ok" => ~loc[p].astray
 
 (* Somebody else may have made the row and be waiting. Once the owner has  *)
 (* claimed it, nothing from before is left. (The confirm-your-email link   *)
@@ -457,6 +528,7 @@ NoLinkWasted ==
   \A t \in Rows : (IsTok(t) /\ db[t] # None /\ ~db[t].live) =>
     /\ db[t].purpose = "verify" => db[User].verified
     /\ db[t].purpose = "reset"  => db[Epoch].last # 0
+    /\ db[t].purpose = "change" => db[User].addr # 0
 
 NoSessionForBannedUser == db[User].banned => Sessions = {}
 

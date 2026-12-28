@@ -69,3 +69,58 @@ test("refuses a map that would hide something", () => {
   bad({ a: { steps: ["begin", "read session"] } }, /never committed/);
   bad({ a: { steps: ["check session"] } }, /before any "read session"/);
 });
+
+const proven = (requests, kinds = {}) => checkMap({ kinds, requests }).proven;
+
+test("says what holds for any number of requests", () => {
+  assert.deepEqual(proven({ "sign-in": SIGN_IN, reset: RESET }), { kinds: ["password", "session"], why: {} });
+});
+
+test("names the step that keeps a kind from being proven", () => {
+  const late = { steps: [...SIGN_IN.steps, "insert device"] };
+  const reset = { ends: [...RESET.ends, "device"], steps: ["begin", "lock user", "replace password", "delete session", "delete device", "commit"] };
+  const { kinds, why } = proven({ "sign-in": late, reset });
+  assert.deepEqual(kinds, ["password", "session"]);
+  assert.match(why.device, /^sign-in: "insert device" without holding the lock/);
+});
+
+test("proves nothing about a kind that rests on an unproven one, or that no row lock reaches", () => {
+  const copy = { steps: ["read session", "begin", "lock user", "check session", "insert ticket", "commit"] };
+  const reset = { ends: [...RESET.ends, "ticket"], steps: ["begin", "lock user", "replace password", "delete session", "delete ticket", "commit"] };
+  const { kinds, why } = proven({ "sign-in": SIGN_IN, copy, reset }, { session: { kv: true } });
+  assert.deepEqual(kinds, ["password"]);
+  assert.match(why.ticket, /rests on session/);
+});
+
+test("finds a password change that rests on a password another change replaced", () => {
+  const change = { ends: ["password", "session"], keeps: ["session"],
+    steps: ["read session", "read password", "begin", "lock user", "replace password", "delete other session", "commit"] };
+  assert.deepEqual(found({ change }), ["opened-late password: change + change"]);
+});
+
+test("a link ended by its id is not all links ended", () => {
+  const forgot = { steps: ["begin", "lock user", "insert link", "commit"] };
+  const reset = (gone) => ({ ends: ["password", "session", "link"],
+    steps: ["read link", "begin", "lock user", "check link", "replace password", gone, "delete session", "commit"] });
+  const run = (gone) => checkMap({ requests: { "sign-in": SIGN_IN, forgot, reset: reset(gone) } }, { requests: 3 });
+  assert.deepEqual(run("delete link").problems, []);
+  assert.deepEqual(run("delete link").proven.why, {});
+  const one = run("delete one link");
+  assert.ok(one.problems.some((p) => p.rule === "survives" && p.kind === "link"));
+  assert.match(one.proven.why.link, /does not delete every link/);
+});
+
+test("a session joined into the locking statement is read before the lock", () => {
+  const enrol = { steps: ["read session", "begin", "lock user", "check user", "insert passkey", "commit"] };
+  const reset = { ends: [...RESET.ends, "passkey"], steps: ["begin", "lock user", "replace password", "delete session", "delete passkey", "commit"] };
+  assert.deepEqual(found({ enrol, reset }), ["opened-late passkey: enrol + reset"]);
+});
+
+test("proves nothing about a reset that changes the password before its transaction", () => {
+  const reset = { ends: ["password", "session"], steps: ["replace password", "begin", "lock user", "delete session", "commit"] };
+  assert.deepEqual(proven({ "sign-in": SIGN_IN, reset }).kinds, []);
+});
+
+test("asks for what a request keeps to be in what it ends", () => {
+  assert.throws(() => checkMap({ requests: { reset: { ...RESET, ends: ["password"], leaves: { session: "-" }, keeps: ["session"] } } }), /list it in "ends"/);
+});

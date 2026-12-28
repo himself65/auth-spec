@@ -44,7 +44,7 @@ Every route below manages credentials, so it accepts only a principal with `via 
 
 - Requires a session (API key: 403), **a proven primary identifier** — `emailVerified` for an email account, `phoneVerified` for a phone-only one — **and recent authentication**: the session's `authenticatedAt` is at most 15 minutes old, or the user completes a step-up first
 - Body: `{ name, scopes?, expiresAt? }`
-- Generate key, store SHA-256 hash + prefix
+- Generate the key. Then in one transaction lock the user row, re-read the calling session, refuse if it is gone (401), and store the SHA-256 hash + prefix. A password reset leaves keys working and mails the owner a list of them; a key stored just after the reset is on no list, and the thief keeps it unnoticed
 - Return `{ id, name, key, prefix, scopes, expiresAt, createdAt }`
 - `key` is the full plaintext key — shown only at creation
 
@@ -65,12 +65,12 @@ Every route below manages credentials, so it accepts only a principal with `via 
 - Requires a session (API key: 403)
 - Body: `{ enabled?, name?, scopes?, expiresAt? }`
 - Update the specified key. The `enabled` field allows disabling a key without deleting it (useful for incident response).
-- Widening `scopes`, extending `expiresAt` or re-enabling a key hands out access, so those changes need the same recent authentication as creation; disabling, narrowing and renaming do not
+- Widening `scopes`, extending `expiresAt` or re-enabling a key hands out access, so those changes need the same recent authentication as creation, and the same lock and second look at the session; disabling, narrowing and renaming do not
 - Return updated key metadata
 
 **POST /api/auth/api-keys/:keyId/rotate** _(optional, recommended)_
 
-- Requires a session (API key: 403), with the same proven-identifier and recent-authentication gates as creation — rotation mints a new credential
+- Requires a session (API key: 403), with the same proven-identifier and recent-authentication gates as creation, and the same lock and second look at the session — rotation mints a new credential
 - Mint a fresh secret for the same row: keep the lookup `prefix` (it is public, and it is what the middleware finds the row by), overwrite `keyHash`, keep `id`, `name`, `scopes`, `expiresAt`, and bump `updatedAt`. Return `{ id, name, key, prefix, ... }` with the new plaintext `key` — shown once, exactly like creation
 - The old secret stops authenticating the moment the row is updated (no grace window by default; if a deploy needs overlap, keep a short-lived `previousKeyHash`/`previousKeyExpiresAt` pair on the row — same prefix, so the middleware compares against both until the expiry — and clear it after; never a permanent second key)
 - Rotation exists so the response to a leaked key is not "delete it and re-create it by hand": the row's identity, scopes, and audit history survive, and the incident is one call. Record who rotated it and when (see below)

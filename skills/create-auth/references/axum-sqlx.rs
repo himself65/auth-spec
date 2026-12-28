@@ -471,22 +471,25 @@ enum SignInMethod<'a> {
 // calls this. A check written into one handler instead is skipped by the next method somebody
 // adds. None means refused — the user is gone, or the credential changed while it was being
 // verified — and is answered like a wrong password.
+//
+// It runs in the caller's transaction. Whatever else opens the account, such as a trusted device
+// or a handoff code, is inserted by the caller after this returns and before the commit; a
+// sign-in by a mailed link or code consumes it in the same transaction, before this. The token
+// goes to the client only after the commit.
 async fn complete_sign_in(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     user_id: &str,
     method: SignInMethod<'_>,
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<Option<(User, String)>, sqlx::Error> {
-    let mut tx = pool.begin_with(BEGIN).await?;
-
     // FOR SHARE: a ban or deletion that commits first is seen here, and one that comes later
     // waits for this transaction and then finds the new session to delete.
     let user = sqlx::query_as::<_, User>(
         "SELECT id, email, name, image, email_verified, created_at, updated_at FROM users WHERE id = $1 FOR SHARE"
     )
     .bind(user_id)
-    .fetch_optional(&mut *tx).await?;
+    .fetch_optional(&mut *conn).await?;
     let Some(user) = user else { return Ok(None) };
     // This core build has no ban flag. If you add one, refuse a banned user here, and in
     // get_session too: it must answer 401 for a session the ban failed to delete.
@@ -502,7 +505,7 @@ async fn complete_sign_in(
                 "SELECT password_hash FROM accounts WHERE user_id = $1 AND provider_id = 'credential' FOR SHARE"
             )
             .bind(&user.id)
-            .fetch_optional(&mut *tx).await?;
+            .fetch_optional(&mut *conn).await?;
             if !matches!(current, Some((Some(hash),)) if hash == verified_hash) {
                 return Ok(None);
             }
@@ -511,9 +514,7 @@ async fn complete_sign_in(
     // Nor does it have 2FA; if the user has it on and `method` does not already satisfy it,
     // return a challenge here and insert no session.
 
-    let token = create_session(&mut tx, &user.id, ip_address, user_agent).await?;
-    // The token leaves this function only once its row is stored.
-    tx.commit().await?;
+    let token = create_session(conn, &user.id, ip_address, user_agent).await?;
     Ok(Some((user, token)))
 }
 
@@ -650,7 +651,13 @@ async fn sign_in(
 
     let method = SignInMethod::Password { verified_hash: &verified_hash };
     let ip_address = state.client_ip(&headers, addr);
-    match complete_sign_in(&state.pool, &user_id, method, ip_address, extract_user_agent(&headers)).await {
+    let signed_in = async {
+        let mut tx = state.pool.begin_with(BEGIN).await?;
+        let signed_in = complete_sign_in(&mut tx, &user_id, method, ip_address, extract_user_agent(&headers)).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(signed_in)
+    };
+    match signed_in.await {
         Ok(Some((user, token))) => Json(AuthResponse { user: user.into(), token }).into_response(),
         Ok(None) => error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
         Err(err) => server_error("sign-in: complete", err),

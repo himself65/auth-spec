@@ -451,43 +451,47 @@ async function createSession(
 // deleted them all, and survive it. FOR SHARE makes the two take turns: either the reset waits
 // and then deletes this session, or this waits and then sees the new hash and refuses.
 //
+// Runs in the caller's transaction. Whatever else opens the account, such as a trusted device or
+// a handoff code, is inserted by the caller after this returns and before the commit; a sign-in
+// by a mailed link or code consumes it in the same transaction, before this. The token goes to
+// the client only after the commit.
+//
 // Returns null when the sign-in must be refused; the caller answers with its generic 401.
 export async function completeSignIn(
+  tx: Tx,
   userId: string,
   method: SignInMethod,
   client: ClientInfo
 ): Promise<SignedIn | null> {
-  return inTransaction(async (tx) => {
-    // Lock the user row before the credential row, the same order the reset takes them in
-    const [user] = await tx
-      .select()
-      .from(users)
-      .where(eq(users.id, userId))
+  // Lock the user row before the credential row, the same order the reset takes them in
+  const [user] = await tx
+    .select()
+    .from(users)
+    .where(eq(users.id, userId))
+    .for("share");
+
+  // A build that can ban, disable or soft-delete users refuses them here. GET /session must
+  // refuse them too, or a session that the ban failed to delete keeps working.
+  if (!user) return null;
+
+  if (method.kind === "password") {
+    if (!user.emailVerified) return null;
+
+    const [credential] = await tx
+      .select({ passwordHash: accounts.passwordHash })
+      .from(accounts)
+      .where(
+        and(eq(accounts.providerId, "credential"), eq(accounts.accountId, userId))
+      )
       .for("share");
+    if (credential?.passwordHash !== method.verifiedHash) return null;
+  }
 
-    // A build that can ban, disable or soft-delete users refuses them here. GET /session must
-    // refuse them too, or a session that the ban failed to delete keeps working.
-    if (!user) return null;
+  // A build with two-factor auth returns a challenge here, for every method that does not
+  // already satisfy it, and inserts nothing
 
-    if (method.kind === "password") {
-      if (!user.emailVerified) return null;
-
-      const [credential] = await tx
-        .select({ passwordHash: accounts.passwordHash })
-        .from(accounts)
-        .where(
-          and(eq(accounts.providerId, "credential"), eq(accounts.accountId, userId))
-        )
-        .for("share");
-      if (credential?.passwordHash !== method.verifiedHash) return null;
-    }
-
-    // A build with two-factor auth returns a challenge here, for every method that does not
-    // already satisfy it, and inserts nothing
-
-    const token = await createSession(tx, user.id, client);
-    return { user: { id: user.id, email: user.email, name: user.name }, token };
-  });
+  const token = await createSession(tx, user.id, client);
+  return { user: { id: user.id, email: user.email, name: user.name }, token };
 }
 
 // --- app/api/auth/sign-up/route.ts ---
@@ -626,10 +630,9 @@ export const POST = handle(async (request) => {
     return invalidCredentials();
   }
 
-  const signedIn = await completeSignIn(
-    user.id,
-    { kind: "password", verifiedHash: user.passwordHash },
-    clientInfo(request)
+  const method = { kind: "password", verifiedHash: user.passwordHash } as const;
+  const signedIn = await inTransaction((tx) =>
+    completeSignIn(tx, user.id, method, clientInfo(request))
   );
 
   return signedIn ? NextResponse.json(signedIn) : invalidCredentials();

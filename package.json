@@ -11,7 +11,7 @@
     "eval": "evals/scripts/run.sh",
     "eval:check": "node evals/scripts/check-regex.mjs evals",
     "eval:compare": "evals/scripts/compare-branch.sh",
-    "formal": "node --test formal/flows.test.mjs && node formal/check.mjs && node formal/compare.mjs"
+    "formal": "node --test formal/flows.test.mjs && node formal/check.mjs && node formal/compare.mjs && node formal/prove.mjs"
   },
   "license": "MIT",
   "engines": {

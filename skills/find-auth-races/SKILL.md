@@ -34,6 +34,8 @@ node ${CLAUDE_SKILL_DIR}/scripts/check-flows.mjs auth-flows.json --requests 3
 
 It needs only Node 18. Without `--requests 3` it tries pairs only: faster, for while you correct the map. For each problem it prints the shortest order of statements that leads there. Fix the map when it says a step makes no sense, and compare every printed line with the code once more: a wrong line gives a wrong candidate, a missing lock gives a false alarm, and a lock that is not in the code hides a bug.
 
+When it finds nothing, it also says how far that goes. Two or three requests at a time are tried; for kinds of access that every request treats by one locking rule, there is a proof for **any number**. For the others it names the first step that breaks the rule. That is not a bug by itself, because another lock may do the job, but it is the place to look first, and the statement to move if the user wants more than "we tried".
+
 It covers PostgreSQL at READ COMMITTED (the default), and Redis-like stores through `"kv": true`. For MySQL, SQLite or another isolation level, use its output only as a list of what to try.
 
 It cannot see everything. Also look for these by hand:
