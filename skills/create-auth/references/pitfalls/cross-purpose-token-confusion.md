@@ -14,6 +14,7 @@ if (row) return signInByEmail(JSON.parse(row).email);
 // GOOD — the consumer names its purpose; a value minted elsewhere cannot resolve
 const row = await kv.getAndDelete(`magic-link:${sha256(token)}`);
 if (!row) return unauthorized();
+// a sign-in from KV must also check the user's sessionEpoch: references/features/kv-cache.md
 ```
 
 Rules:

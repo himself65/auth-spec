@@ -21,12 +21,13 @@ All three are session-only: an API key is refused with 403 (`references/features
 - Requires valid session (Bearer token)
 - Delete the specified session if it belongs to the current user
 - Return 404 if the session doesn't exist or doesn't belong to the user
+- This ends one browser. A handoff or device code that session issued or approved dies with it, because redeeming re-reads the session (`references/pitfalls/nullable-owner-gate.md`). A change-email link it requested does not, so next to the button offer "sign out everywhere else" to someone who does not recognize the device
 - Cannot delete the current session (use sign-out instead) — return 400
 - Return 200 on success
 
 **DELETE /api/auth/sessions**
 - Requires valid session (Bearer token)
-- Delete all sessions for the current user EXCEPT the current one
+- Delete all sessions for the current user EXCEPT the current one, and what the other browsers left behind for later (Implementation Rules below)
 - Return `{ revoked: {count} }` with the number of sessions deleted
 
 ## Implementation Rules
@@ -39,7 +40,7 @@ All three are session-only: an API key is refused with 403 (`references/features
 - Session listing should only return non-expired sessions
 - Order sessions by createdAt descending (most recent first)
 - Implement "delete all" as one set-based delete keyed on userId and excluding the current session id (`DELETE FROM session WHERE user_id = $1 AND id <> $2`), not a loop over the listing results — a listing that comes back short (a bad row, pagination, a stale cache) would leave sessions alive while the response still reports `{ revoked: n }`. `$2` must never be NULL: `id <> NULL` is never true, so the statement deletes nothing and raises no error. To revoke every session run it without that condition; see `revokeAllSessions` in `skills/security-best-practice/rules/session-security.md`
-- Run it in one transaction that locks the user row first and re-reads the calling session. With Two-Factor installed, delete the user's TrustedDevice rows in it too: without the lock, a sign-in under way on a trusted device stores its session just after the delete
+- Run it in one transaction that locks the user row first and re-reads the calling session. Before the sessions, delete the rest of the shorter list, for requests that sign out the user's *other* browsers, under **What a new password ends** (`SKILL.md`, Implementation Rules). Without that list a thief redeems a device code approved earlier, or opens a change-email link, after the owner was told every other device is out. Without the lock, a sign-in under way on a trusted device stores its session just after the delete
 - The write decides the response: take `n` from the statement's row count, and answer a store error with a 5xx, never `{ revoked: 0 }` or a swallowed 200 — telling a user a stolen session is dead while it still works is worse than an error
 - If sessions are also cached or mirrored outside the session table, revoke from every store and report success only once all of them succeeded — a failed read of one store must not skip the delete against the other. If a KV store is read *without* the session table, deleting the listed tokens is not enough: use the revoke-all rule in `references/features/kv-cache.md`
 

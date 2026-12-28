@@ -28,8 +28,8 @@ Accept `username` at sign-up only with the documented alternative contract (auto
 - Requires a session (an API key gets 403) — and, because a username is a sign-in identifier here, recent authentication: `authenticatedAt` at most 15 minutes old, or a step-up (see the sudo-mode row in `skills/security-best-practice/rules/session-security.md`)
 - Body: `{ username }`
 - Validate username: 3-32 chars, alphanumeric + underscores only, case-insensitive; store it in lowercase
-- If the project runs **immutable usernames** (see Implementation Rules), this endpoint only *sets* a username on a row that has none: return 409 (or 403) when one is already set
-- Update username, return 200 with updated user
+- If the project runs **immutable usernames** (see Implementation Rules), this endpoint only *sets* a username on a row that has none: the update carries `AND username IS NULL`, and no row changed is the 409. Checked beforehand instead, two overlapping requests both find it empty and the second replaces the first
+- In one transaction lock the user row, re-read the calling session (401 if it is gone) and update username. Return 200 with updated user
 - Return 409 if username already taken — decided by the unique constraint on the write, not by a lookup before it
 
 ## Implementation Rules

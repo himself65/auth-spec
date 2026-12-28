@@ -44,7 +44,7 @@ Every route below manages credentials, so it accepts only a principal with `via 
 
 - Requires a session (API key: 403), **a proven primary identifier** — `emailVerified` for an email account, `phoneVerified` for a phone-only one — **and recent authentication**: the session's `authenticatedAt` is at most 15 minutes old, or the user completes a step-up first
 - Body: `{ name, scopes?, expiresAt? }`
-- Generate the key. Then in one transaction lock the user row, re-read the calling session, refuse if it is gone (401), and store the SHA-256 hash + prefix. A password reset leaves keys working and mails the owner a list of them; a key stored just after the reset is on no list, and the thief keeps it unnoticed
+- Generate the key. Then store it as **Whatever opens the account is stored under that same lock** in `SKILL.md` says: in one transaction lock the user row (`FOR NO KEY UPDATE`, because of the cap below), re-read the calling session `FOR SHARE`, refuse if it is gone (401), count the user's active keys (at most 25, see Implementation Rules), and store the SHA-256 hash + prefix. A password reset leaves keys working and mails the owner a list of them; a key stored just after the reset is on no list, and the thief keeps it unnoticed
 - Return `{ id, name, key, prefix, scopes, expiresAt, createdAt }`
 - `key` is the full plaintext key — shown only at creation
 
@@ -65,7 +65,8 @@ Every route below manages credentials, so it accepts only a principal with `via 
 - Requires a session (API key: 403)
 - Body: `{ enabled?, name?, scopes?, expiresAt? }`
 - Update the specified key. The `enabled` field allows disabling a key without deleting it (useful for incident response).
-- Widening `scopes`, extending `expiresAt` or re-enabling a key hands out access, so those changes need the same recent authentication as creation, and the same lock and second look at the session; disabling, narrowing and renaming do not
+- Widening `scopes`, extending `expiresAt` or re-enabling a key hands out access, so those changes need the same proven identifier and recent authentication as creation; disabling, narrowing and renaming do not
+- A request that sends `enabled: true`, `scopes` or `expiresAt` counts as widening unless the stored key shows that it gives nothing new (`null` in either of the last two means no limit, so it is the widest value). Decide that in the transaction that writes: lock the user row and re-read the calling session as for creation, then read the key row `FOR UPDATE`, compare, refuse a widening that lacks those two gates, and write only the columns the request names. Decided any earlier, a request that changed nothing when it was checked turns a key back on that the owner has disabled meanwhile
 - Return updated key metadata
 
 **POST /api/auth/api-keys/:keyId/rotate** _(optional, recommended)_
@@ -91,7 +92,7 @@ Every route below manages credentials, so it accepts only a principal with `via 
 - Use SHA-256 (not bcrypt) for API key hashing — keys are high-entropy so brute force is not practical, and lookup speed matters
 - Update `lastUsedAt` on each successful authentication. This is telemetry, not an access-control gate, so it is the one write that may be fire-and-forget to avoid latency — but on serverless/edge defer it through the platform's `waitUntil` (or equivalent), not a bare floating promise, or it is dropped when the instance freezes at response time. Never defer the checks that decide the 401.
 - Scopes are optional — if present, they restrict what the key can access. A key with null scopes reaches every route that opted in to keys, and is still not a session
-- A user should have a max of 25 active API keys
+- A user should have a max of 25 active API keys. Count them in the transaction that creates a key, re-enables one or extends an expired one, in a statement after the user row is locked `FOR NO KEY UPDATE`; under `FOR SHARE` two requests count side by side and both pass
 - Creating a key requires a proven primary identifier and recent authentication, not just a live session — an API key is a bearer credential that outlives the session that minted it and is untouched by password reset, so neither an account that has proven no identifier at all nor a thief holding an old stolen session may mint one
 - **An API key is not a session.** The auth helper accepts either credential but returns which one was used: `{ userId, via: 'session' | 'api-key', sessionId?, scopes? } | null`, never a bare user. A route is session-only by default and accepts keys only by opting in with the scope it needs. These routes never accept a key, whatever its scopes: API-key create/list/update/rotate/delete, passkey and 2FA enrolment or removal, password/email/phone change, OAuth link/unlink, session list/revoke, device or OAuth consent approval, account deletion. Otherwise a leaked read-only key mints an unscoped one, and revoking the leak achieves nothing
 - **Do not build a fake Session object for key requests**, because every `if (session)` check would accept it. A request authenticated by a key never creates, refreshes or returns a session or its cookie: that session would survive deleting the key (better-auth #13182)

@@ -13,8 +13,10 @@ function map(has) {
   const lock = (mode) => (has("mint-without-user-lock") ? [] : [`lock user for ${mode}`, "check user"]);
   const writes = ["replace password"];
   const devices = has("reset-spares-devices") ? [] : ["delete trusted_device"];
-  const revokes = ["delete session", "delete challenge",
-    ...LINKS.filter((l) => !has("reset-deletes-no-links") && !(l === "magic_link" && has("reset-spares-magic-links"))).map((l) => `delete ${l}`), ...devices];
+  // In the model one DELETE ends sessions and challenges, and misses a session stored while it waits for a challenge.
+  const revokes = [
+    ...LINKS.filter((l) => !has("reset-deletes-no-links") && !(l === "magic_link" && has("reset-spares-magic-links"))).map((l) => `delete ${l}`),
+    ...devices, "delete session", "delete challenge"];
   const ends = ["password", "session", "challenge", "trusted_device", ...LINKS];
   const requests = {
     "sign-in": { steps: has("sign-in-without-recheck")
@@ -31,13 +33,13 @@ function map(has) {
       ...(has("reset-revokes-first") ? [...revokes, ...writes] : [...writes, ...revokes]), "commit"] },
     ban: { ends: ["session", "challenge"], leaves: { password: "a banned user is refused", reset_link: "same", magic_link: "same", change_link: "same", trusted_device: "same" },
       steps: has("ban-deletes-first")
-        ? ["begin", "delete session", "delete challenge", "disable user", "commit"]
-        : ["begin", "lock user for no key update", "disable user", "delete session", "delete challenge", "commit"] },
+        ? ["begin", ...revokes, "disable user", "commit"]
+        : ["begin", "lock user for no key update", "disable user", ...revokes, "commit"] },
     "send-change": { steps: ["read session", "begin", "lock user for no key update",
       ...(has("change-link-without-session-check") ? [] : ["check session for share"]), "delete change_link", "insert change_link", "commit"] },
     // What a move to another address ends is not a rule both know, so "ends" is left out.
     "change-email": { steps: ["read change_link", "begin", "lock user for no key update", "use change_link", "lock user for update",
-      "delete session", "delete challenge", ...LINKS.map((l) => `delete ${l}`), "commit"] },
+      ...LINKS.map((l) => `delete ${l}`), ...devices, "delete session", "delete challenge", "commit"] },
     "change-password": { ends, keeps: ["session"], steps: ["read session", "read password", "begin", "lock user for no key update",
       ...(has("change-password-without-recheck") ? [] : ["check password for share", "check session for share"]), ...writes,
       ...revokes.map((step) => step.replace("delete session", "delete other session")), "commit"] },

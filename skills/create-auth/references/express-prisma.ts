@@ -178,7 +178,7 @@ function handle(route: (req: Request, res: Response) => Promise<unknown>) {
 // Work that only one branch does (mail goes out only when the address has an account) must
 // change neither the latency nor the status of the response, so it is not awaited and its
 // errors are logged. Use a durable queue if a lost mail must be retried.
-function inBackground(label: string, work: () => Promise<void>): void {
+function inBackground(label: string, work: () => Promise<unknown>): void {
   work().catch((err) => logError(label, err));
 }
 
@@ -256,6 +256,14 @@ async function sendPasswordResetLink(to: string, token: string): Promise<void> {
   });
 }
 
+async function sendFinishSignUpLink(to: string, token: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "Choose a password to finish signing up",
+    text: `Choose a password to finish signing up: ${APP_URL}/reset-password?token=${token}\nIf you did not sign up, ignore this mail.`,
+  });
+}
+
 // The other half of the opaque sign-up. The response cannot say "already registered", so the
 // mailbox does; without this a returning owner waits for a link that never comes.
 async function sendAlreadyRegisteredNotice(to: string): Promise<void> {
@@ -289,6 +297,17 @@ async function lockUser(tx: Prisma.TransactionClient, userId: string): Promise<v
   await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
 }
 
+// Ends what could let someone back in without the new password. Call it after lockUser and the
+// credential write, in the same transaction. A password change (which keeps the calling session), a
+// ban and any other credential strip call it too, once the build has them: with a list of their
+// own, the row that one list forgot is the way back in. Each installed feature adds its rows above
+// the sessions, in the order of "What a new password ends" in SKILL.md, which also says what a
+// verified account keeps.
+async function revokeAccess(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+  await tx.verificationToken.deleteMany({ where: { userId, consumedAt: null } });
+  await tx.session.deleteMany({ where: { userId } });
+}
+
 // Issues a fresh link token and returns the raw value for the email. Outstanding tokens
 // for the same user and purpose are dropped so only the newest link works. Call it in a
 // transaction: without the lock, two overlapping requests each miss the other's token and leave
@@ -317,8 +336,32 @@ async function issueVerificationToken(
   return token;
 }
 
-// How the caller proved who they are. A new sign-in feature adds its kind here ("magic-link",
-// "passkey", "oauth", ...) and calls completeSignIn; it never inserts a session itself.
+// For an address that nobody has confirmed yet: retires its links and mails one to choose a
+// password. Never another confirmation link, because whoever asks may not be the one whose password
+// is on the row. A stranger may have signed up with this address before its owner did, and
+// confirming would activate the stranger's password; the reset replaces it and strips the row.
+// Returns false, and sends nothing, when there is no unconfirmed row.
+async function mailFinishSignUpLink(email: string): Promise<boolean> {
+  const token = await prisma.$transaction(async (tx) => {
+    // Checked by the statement that takes the lock, so a confirmation that commits first wins
+    const [user] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "User" WHERE "email" = ${email} AND NOT "emailVerified" FOR NO KEY UPDATE`;
+    if (!user) return null;
+
+    await tx.verificationToken.deleteMany({
+      where: { userId: user.id, purpose: "verify-email" },
+    });
+    return issueVerificationToken(tx, user.id, email, "password-reset", PASSWORD_RESET_TTL_MS);
+  });
+  if (!token) return false;
+
+  await sendFinishSignUpLink(email, token);
+  return true;
+}
+
+// How the caller proved who they are, with whatever names the row that proved it. A new sign-in
+// feature adds its kind here ({ kind: "passkey", passkeyId }, { kind: "oauth", providerId,
+// accountId }, ...) and calls completeSignIn; it never inserts a session itself.
 type SignInMethod = { kind: "password"; verifiedHash: string };
 
 interface ClientInfo {
@@ -337,6 +380,7 @@ async function createSession(
   tx: Prisma.TransactionClient,
   userId: string,
   client: ClientInfo,
+  authenticatedAt?: Date,
 ): Promise<string> {
   const token = crypto.randomBytes(32).toString("base64url");
   const now = Date.now();
@@ -346,7 +390,7 @@ async function createSession(
       userId,
       tokenHash: hashToken(token),
       expiresAt: new Date(now + SESSION_TTL_MS),
-      authenticatedAt: new Date(now),
+      authenticatedAt: authenticatedAt ?? new Date(now),
       ...client,
     },
   });
@@ -366,12 +410,18 @@ async function createSession(
 // by a mailed link or code consumes it in the same transaction, before this. The token goes to
 // the client only after the commit.
 //
+// Pass `authenticatedAt` only when redeeming a handoff or device code, with the value of the
+// session that issued or approved it. Redeeming proves nothing new: with the default, now, an old
+// stolen session would turn itself into a fresh one that may enrol a passkey. A handoff code also
+// keeps the expiry of the session that issued it: add a parameter for that with the feature.
+//
 // Returns null when the sign-in must be refused; the caller answers with its generic 401.
 async function completeSignIn(
   tx: Prisma.TransactionClient,
   userId: string,
   method: SignInMethod,
   client: ClientInfo,
+  authenticatedAt?: Date,
 ): Promise<SignedIn | null> {
   // Lock the user row before the credential row, the same order the reset takes them in
   const [user] = await tx.$queryRaw<
@@ -382,6 +432,11 @@ async function completeSignIn(
   // refuse them too, or a session that the ban failed to delete keeps working.
   if (!user) return null;
 
+  // Every method looks again, under the lock, at the row that proved it, and refuses if it is gone
+  // or belongs to someone else: a provider re-reads its Account FOR SHARE, a passkey does its
+  // conditional counter update. Otherwise a sign-in through a linked account that the owner has
+  // just removed still gets a session. A link or code consumed in this transaction needs nothing
+  // more.
   if (method.kind === "password") {
     if (!user.emailVerified) return null;
 
@@ -394,7 +449,7 @@ async function completeSignIn(
   // A build with two-factor auth returns a challenge here, for every method that does not
   // already satisfy it, and inserts nothing
 
-  const token = await createSession(tx, user.id, client);
+  const token = await createSession(tx, user.id, client, authenticatedAt);
   return { user: { id: user.id, email: user.email, name: user.name }, token };
 }
 
@@ -449,12 +504,14 @@ router.post("/sign-up", handle(async (req, res) => {
     // it a duplicate would turn an outage into "check your email" with no account behind it.
     if (!isUniqueViolation(err) || !(await emailExists(email))) throw err;
 
-    inBackground("already-registered notice", () => sendAlreadyRegisteredNotice(email));
+    inBackground("duplicate sign-up mail", async () => {
+      if (!(await mailFinishSignUpLink(email))) await sendAlreadyRegisteredNotice(email);
+    });
     return res.status(200).json(CHECK_EMAIL);
   }
 
   // Sent after the account is committed: a mail outage must not roll the sign-up back. A
-  // failure here is not fatal, since /verify-email/send reissues.
+  // failure here is not fatal: /verify-email/send mails another way in.
   inBackground("verification mail", () => sendVerifyEmailLink(email, verifyToken));
   return res.status(200).json(CHECK_EMAIL);
 }));
@@ -483,7 +540,7 @@ router.post("/sign-in", handle(async (req, res) => {
 
   // An unconfirmed address gets the same 401 as a wrong password. "Confirm your email first"
   // would answer the question sign-up refused to, so the sign-in page shows everyone a
-  // "resend confirmation" link (/verify-email/send) instead.
+  // "did not get the link?" action (/verify-email/send) instead.
   if (!user || !passwordHash || !valid || !user.emailVerified) {
     return res.status(401).json({ error: "Invalid credentials" });
   }
@@ -528,8 +585,10 @@ router.post("/sign-out", handle(async (req, res) => {
   return res.json({ success: true });
 }));
 
-// Sign-up issues its own token and mail; this route exists for resends.
-// Rate limit it per address and per IP (3/hour is reasonable) — it sends mail on demand.
+// Sign-up mails the only confirmation link; this route is for people whose link is lost or expired.
+// Rate limit it per address and per IP (3/hour is reasonable), because it sends mail on demand,
+// in a bucket of its own: it mails nothing to a confirmed address, so sharing one with
+// /password-reset/request would let a stranger use up the owner's resets unnoticed.
 router.post("/verify-email/send", handle(async (req, res) => {
   const { email: rawEmail } = (req.body ?? {}) as EmailBody;
   // Canonicalize the email the same way sign-up does before the lookup
@@ -539,18 +598,7 @@ router.post("/verify-email/send", handle(async (req, res) => {
     return res.status(400).json({ error: "Email is required" });
   }
 
-  const user = await prisma.user.findUnique({
-    where: { email, emailVerified: false },
-    select: { id: true },
-  });
-  if (user) {
-    inBackground("verification mail", async () => {
-      const token = await prisma.$transaction((tx) =>
-        issueVerificationToken(tx, user.id, email, "verify-email", VERIFY_EMAIL_TTL_MS),
-      );
-      await sendVerifyEmailLink(email, token);
-    });
-  }
+  inBackground("finish sign-up mail", () => mailFinishSignUpLink(email));
 
   // Always the same 200 — an unknown address must be indistinguishable from a known one
   return res.json(OK);
@@ -604,12 +652,13 @@ router.post("/verify-email/confirm", handle(async (req, res) => {
     return res.status(400).json({ error: "Invalid or expired token" });
   }
 
-  // No credential strip here: this link was issued by the very sign-up that set the
-  // password, so it confirms that password instead of adopting a stranger's.
+  // No credential strip here: this link was mailed by the very sign-up that set the
+  // password, so it confirms that password instead of adopting a stranger's. A link that
+  // anyone may request for any address must strip a row that was never confirmed.
   return res.json(OK);
 }));
 
-// Same contract as /verify-email/send, on a 30-minute token. Rate limit it the same way.
+// Same contract as /verify-email/send, for any registered address. Rate limit it the same way.
 router.post("/password-reset/request", handle(async (req, res) => {
   const { email: rawEmail } = (req.body ?? {}) as EmailBody;
   const email = normalizeEmail(rawEmail);
@@ -684,7 +733,8 @@ router.post("/password-reset/confirm", handle(async (req, res) => {
     // row must never be stripped — its credentials belong to the owner who proved it.
     const claimed = await tx.user.updateMany({
       where: { id: row.userId, email: row.email, emailVerified: false },
-      data: { emailVerified: true },
+      // Whoever planted the row may have written its name and image
+      data: { emailVerified: true, name: null, image: null },
     });
 
     if (claimed.count === 1) {
@@ -728,15 +778,9 @@ router.post("/password-reset/confirm", handle(async (req, res) => {
       });
     }
 
-    // A reset is the remedy for a compromised account, so the attacker's session must
-    // not survive it. Every session dies and none is minted — the user signs in again.
-    await tx.session.deleteMany({ where: { userId: row.userId } });
-    // Nor may any other way back in without the new password: every unspent link here (a
-    // change-email link in a build that has one would hand the account over), and refresh
-    // tokens, trusted devices and pending 2FA challenges in a build that has them
-    await tx.verificationToken.deleteMany({
-      where: { userId: row.userId, consumedAt: null },
-    });
+    // A reset is the remedy for a compromised account, so no session and no link of the
+    // attacker's may survive it. None is minted either — the user signs in again.
+    await revokeAccess(tx, row.userId);
 
     return "ok";
   });

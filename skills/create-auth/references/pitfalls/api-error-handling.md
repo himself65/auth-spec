@@ -40,6 +40,6 @@ try {
 return jsonResponse({ success: true }, 200, { "Set-Cookie": clearedCookie });
 ```
 
-- Sign-out, revoke, ban and delete succeed only after **every** store confirmed the removal. Order: commit, purge cached sessions, then notifications and hooks that can throw. A failed purge fails the request.
+- Sign-out, revoke, ban and delete succeed only after **every** store confirmed the removal. Order: commit, purge cached sessions, then notifications and hooks that can throw. A failed purge fails the request. One KV write comes before the commit, under the user row lock: the `sessions-revoked-before` cutoff for sessions that live in KV (`references/features/kv-cache.md`). Written after it, a crash in between leaves every old session alive.
 - A session token, link, code or challenge is returned or sent only after its row is stored. Inside a transaction check each statement: PostgreSQL turns the `COMMIT` of an aborted transaction into a rollback, and many drivers do not report it.
 - The exception is an endpoint that hides whether an account exists: log the failure, send nothing, and keep the generic reply, because an error only one branch can raise is an oracle.

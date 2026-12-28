@@ -216,7 +216,7 @@ export function warnIfNoMailTransport(): void {
 // Work that only one branch does (mail goes out only when the address has an account) must
 // change neither the latency nor the status of the response. `after` (Next.js 15.1+) runs it once
 // the response is sent, on serverless too, where a bare unawaited promise may be frozen mid-flight.
-export function inBackground(label: string, work: () => Promise<void>): void {
+export function inBackground(label: string, work: () => Promise<unknown>): void {
   after(async () => {
     try {
       await work();
@@ -240,6 +240,14 @@ export async function sendPasswordResetLink(to: string, token: string): Promise<
     to,
     subject: "Reset your password",
     text: `Choose a new password: ${APP_ORIGIN}/reset-password?token=${token}`,
+  });
+}
+
+export async function sendFinishSignUpLink(to: string, token: string): Promise<void> {
+  await sendMail?.({
+    to,
+    subject: "Choose a password to finish signing up",
+    text: `Choose a password to finish signing up: ${APP_ORIGIN}/reset-password?token=${token}\nIf you did not sign up, ignore this mail.`,
   });
 }
 
@@ -292,8 +300,9 @@ export async function hashToken(token: string): Promise<string> {
 // --- lib/verification.ts ---
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { verificationTokens } from "@/lib/schema";
-import { lockUser, type Tx } from "@/lib/session";
+import { sendFinishSignUpLink } from "@/lib/mail";
+import { users, verificationTokens } from "@/lib/schema";
+import { inTransaction, lockUser, type Tx } from "@/lib/session";
 import { hashToken, newToken } from "@/lib/token";
 
 export type VerificationPurpose = "verify-email" | "password-reset";
@@ -334,6 +343,37 @@ export async function issueVerificationToken(
   });
 
   return token;
+}
+
+// For an address that nobody has confirmed yet: retires its links and mails one to choose a
+// password. Never another confirmation link, because whoever asks may not be the one whose password
+// is on the row. A stranger may have signed up with this address before its owner did, and
+// confirming would activate the stranger's password; the reset replaces it and strips the row.
+// Returns false, and sends nothing, when there is no unconfirmed row.
+export async function mailFinishSignUpLink(email: string): Promise<boolean> {
+  const token = await inTransaction(async (tx) => {
+    // Checked by the statement that takes the lock, so a confirmation that commits first wins
+    const [user] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, email), eq(users.emailVerified, false)))
+      .for("no key update");
+    if (!user) return null;
+
+    await tx
+      .delete(verificationTokens)
+      .where(
+        and(
+          eq(verificationTokens.userId, user.id),
+          eq(verificationTokens.purpose, "verify-email")
+        )
+      );
+    return issueVerificationToken(tx, "password-reset", user.id, email);
+  });
+  if (!token) return false;
+
+  await sendFinishSignUpLink(email, token);
+  return true;
 }
 
 // Unknown, expired, already-consumed and wrong-`purpose` tokens are all the same
@@ -383,9 +423,9 @@ export async function consumeVerificationToken(
 }
 
 // --- lib/session.ts ---
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { accounts, sessions, users } from "@/lib/schema";
+import { accounts, sessions, users, verificationTokens } from "@/lib/schema";
 import { hashToken, newToken } from "@/lib/token";
 import type { ClientInfo } from "@/lib/http";
 
@@ -413,8 +453,27 @@ export async function lockUser(tx: Tx, userId: string): Promise<void> {
     .for("no key update");
 }
 
-// How the caller proved who they are. A new sign-in feature adds its kind here ("magic-link",
-// "passkey", "oauth", ...) and calls completeSignIn; it never inserts a session itself.
+// Ends what could let someone back in without the new password. Call it after lockUser and the
+// credential write, in the same transaction. A password change (which keeps the calling session), a
+// ban and any other credential strip call it too, once the build has them: with a list of their
+// own, the row that one list forgot is the way back in. Each installed feature adds its rows above
+// the sessions, in the order of "What a new password ends" in SKILL.md, which also says what a
+// verified account keeps.
+export async function revokeAccess(tx: Tx, userId: string): Promise<void> {
+  await tx
+    .delete(verificationTokens)
+    .where(
+      and(
+        eq(verificationTokens.userId, userId),
+        isNull(verificationTokens.consumedAt)
+      )
+    );
+  await tx.delete(sessions).where(eq(sessions.userId, userId));
+}
+
+// How the caller proved who they are, with whatever names the row that proved it. A new sign-in
+// feature adds its kind here ({ kind: "passkey", passkeyId }, { kind: "oauth", providerId,
+// accountId }, ...) and calls completeSignIn; it never inserts a session itself.
 export type SignInMethod = { kind: "password"; verifiedHash: string };
 
 export interface SignedIn {
@@ -427,7 +486,8 @@ export interface SignedIn {
 async function createSession(
   tx: Tx,
   userId: string,
-  client: ClientInfo
+  client: ClientInfo,
+  authenticatedAt?: Date
 ): Promise<string> {
   const token = newToken();
   const now = Date.now();
@@ -437,7 +497,7 @@ async function createSession(
     userId,
     tokenHash: await hashToken(token),
     expiresAt: new Date(now + SESSION_TTL_MS),
-    authenticatedAt: new Date(now),
+    authenticatedAt: authenticatedAt ?? new Date(now),
     ...client,
   });
 
@@ -456,12 +516,18 @@ async function createSession(
 // by a mailed link or code consumes it in the same transaction, before this. The token goes to
 // the client only after the commit.
 //
+// Pass `authenticatedAt` only when redeeming a handoff or device code, with the value of the
+// session that issued or approved it. Redeeming proves nothing new: with the default, now, an old
+// stolen session would turn itself into a fresh one that may enrol a passkey. A handoff code also
+// keeps the expiry of the session that issued it: add a parameter for that with the feature.
+//
 // Returns null when the sign-in must be refused; the caller answers with its generic 401.
 export async function completeSignIn(
   tx: Tx,
   userId: string,
   method: SignInMethod,
-  client: ClientInfo
+  client: ClientInfo,
+  authenticatedAt?: Date
 ): Promise<SignedIn | null> {
   // Lock the user row before the credential row, the same order the reset takes them in
   const [user] = await tx
@@ -474,6 +540,11 @@ export async function completeSignIn(
   // refuse them too, or a session that the ban failed to delete keeps working.
   if (!user) return null;
 
+  // Every method looks again, under the lock, at the row that proved it, and refuses if it is gone
+  // or belongs to someone else: a provider re-reads its Account FOR SHARE, a passkey does its
+  // conditional counter update. Otherwise a sign-in through a linked account that the owner has
+  // just removed still gets a session. A link or code consumed in this transaction needs nothing
+  // more.
   if (method.kind === "password") {
     if (!user.emailVerified) return null;
 
@@ -490,14 +561,14 @@ export async function completeSignIn(
   // A build with two-factor auth returns a challenge here, for every method that does not
   // already satisfy it, and inserts nothing
 
-  const token = await createSession(tx, user.id, client);
+  const token = await createSession(tx, user.id, client, authenticatedAt);
   return { user: { id: user.id, email: user.email, name: user.name }, token };
 }
 
 // --- app/api/auth/sign-up/route.ts ---
 // `db`, `eq` and `and` are imported by the lib sections above; in a real project
 // each file repeats the imports it uses.
-import { users, accounts, sessions, verificationTokens } from "@/lib/schema";
+import { users, accounts, sessions } from "@/lib/schema";
 import { normalizeEmail, isValidEmail } from "@/lib/email";
 import { isValidPassword } from "@/lib/password";
 import { isUniqueViolation } from "@/lib/errors";
@@ -559,8 +630,8 @@ export const POST = handle(async (request) => {
         accountId: userId,
         passwordHash,
       });
-      // Issue the confirmation token alongside the row it proves. Nothing else
-      // in a password-only build ever sets emailVerified, and a row that never
+      // Issue the confirmation token alongside the row it proves. Only this link
+      // or a password reset sets emailVerified in this build, and a row that never
       // proves an identifier is reaped.
       return issueVerificationToken(tx, "verify-email", userId, email);
     });
@@ -569,19 +640,21 @@ export const POST = handle(async (request) => {
     // it a duplicate would turn an outage into "check your email" with no account behind it.
     if (!isUniqueViolation(err, "users_email_unique")) throw err;
 
-    inBackground("already-registered notice", () => sendAlreadyRegisteredNotice(email));
+    inBackground("duplicate sign-up mail", async () => {
+      if (!(await mailFinishSignUpLink(email))) await sendAlreadyRegisteredNotice(email);
+    });
     return checkEmail();
   }
 
   // Sent after the commit, so a mail failure cannot roll back the new account. It is
-  // not fatal either, since verify-email/send reissues.
+  // not fatal either: verify-email/send mails another way in.
   inBackground("verification mail", () => sendVerifyEmailLink(email, verifyToken));
   return checkEmail();
 });
 
 // --- app/api/auth/sign-in/route.ts ---
 import { compare, hashSync } from "bcryptjs";
-import { completeSignIn, inTransaction, lockUser } from "@/lib/session";
+import { completeSignIn, inTransaction, lockUser, revokeAccess } from "@/lib/session";
 
 type SignInBody = { email: unknown; password: unknown };
 
@@ -625,7 +698,7 @@ export const POST = handle(async (request) => {
 
   // An unconfirmed address gets the same 401 as a wrong password. "Confirm your email first"
   // would answer the question sign-up refused to, so the sign-in page shows everyone a
-  // "resend confirmation" link (verify-email/send) instead.
+  // "did not get the link?" action (verify-email/send) instead.
   if (!user?.passwordHash || !valid || !user.emailVerified) {
     return invalidCredentials();
   }
@@ -686,9 +759,11 @@ export const POST = handle(async (request) => {
 });
 
 // --- app/api/auth/verify-email/send/route.ts ---
-// Sign-up issues its own token and mail; this route exists for resends. Rate
-// limit it per address and per IP (3 per hour is reasonable) — it sends mail on
-// demand.
+// Sign-up mails the only confirmation link; this route is for people whose link is
+// lost or expired. Rate limit it per address and per IP (3 per hour is reasonable),
+// because it sends mail on demand, in a bucket of its own: it mails nothing to a confirmed
+// address, so sharing one with password-reset/request would let a stranger use up the
+// owner's resets unnoticed.
 type VerifyEmailSendBody = { email: unknown };
 
 export const POST = handle(async (request) => {
@@ -700,20 +775,7 @@ export const POST = handle(async (request) => {
     return NextResponse.json({ error: "Invalid email" }, { status: 400 });
   }
 
-  const user = await db
-    .select()
-    .from(users)
-    .where(and(eq(users.email, email), eq(users.emailVerified, false)))
-    .limit(1);
-
-  if (user.length > 0) {
-    inBackground("verification mail", async () => {
-      const token = await inTransaction((tx) =>
-        issueVerificationToken(tx, "verify-email", user[0].id, email)
-      );
-      await sendVerifyEmailLink(email, token);
-    });
-  }
+  inBackground("finish sign-up mail", () => mailFinishSignUpLink(email));
 
   // Same 200 whether or not the address has an account — this endpoint must not
   // reveal which addresses are registered.
@@ -765,9 +827,10 @@ export const POST = handle(async (request) => {
       .where(and(eq(users.id, proof.userId), eq(users.email, proof.email)))
       .returning({ id: users.id });
 
-    // No credential strip here: this link was issued by the very sign-up that
+    // No credential strip here: this link was mailed by the very sign-up that
     // set the password, so it confirms that password rather than adopting a
-    // stranger's — unlike a magic link, which anyone may request for any address.
+    // stranger's. A link that anyone may request for any address must strip a row
+    // that was never confirmed.
     return proved.length === 1;
   });
 
@@ -782,7 +845,7 @@ export const POST = handle(async (request) => {
 });
 
 // --- app/api/auth/password-reset/request/route.ts ---
-// Same contract as verify-email/send, including the rate limit.
+// Same contract as verify-email/send, for any registered address, including the rate limit.
 type PasswordResetRequestBody = { email: unknown };
 
 export const POST = handle(async (request) => {
@@ -868,7 +931,8 @@ export const POST = handle(async (request) => {
     // authorizes the strip, and it serializes concurrent proofs to one stripper.
     const claimed = await tx
       .update(users)
-      .set({ emailVerified: true, updatedAt: new Date() })
+      // Whoever planted the row may have written its name and image
+      .set({ emailVerified: true, name: null, image: null, updatedAt: new Date() })
       .where(
         and(
           eq(users.id, proof.userId),
@@ -924,21 +988,9 @@ export const POST = handle(async (request) => {
       });
     }
 
-    // A reset is the remedy for a compromised account, so the attacker's session
-    // must not survive it. Mint none — require a fresh sign-in.
-    await tx.delete(sessions).where(eq(sessions.userId, proof.userId));
-    // Nor may any other way back in without the new password: every unspent link
-    // here (a change-email link in a build that has one would hand the account
-    // over), and refresh tokens, trusted devices and pending 2FA challenges in a
-    // build that has them
-    await tx
-      .delete(verificationTokens)
-      .where(
-        and(
-          eq(verificationTokens.userId, proof.userId),
-          isNull(verificationTokens.consumedAt)
-        )
-      );
+    // A reset is the remedy for a compromised account, so no session and no link of
+    // the attacker's may survive it. Mint none — require a fresh sign-in.
+    await revokeAccess(tx, proof.userId);
 
     return proof.email;
   });

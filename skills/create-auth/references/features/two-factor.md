@@ -52,14 +52,14 @@ Add to **Session** table:
 - Same three gates as `/enable` — this is the leg that sets `enabled = true`
 - Body: `{ code }` (6-digit TOTP code)
 - Verify TOTP code against stored secret (allow ±1 time step window)
-- If valid: enable and spend the code's step `s` in one write that names the secret you checked — `UPDATE two_factor SET enabled = true, last_used_step = $s WHERE user_id = $1 AND secret = $2 AND enabled = false AND (last_used_step IS NULL OR last_used_step < $s)` — in one transaction that first locks the user row and re-reads the calling session (gone means a password reset ended it: refuse), and that also deletes the user's other sessions (they were opened without the factor; the current one stays). Then return 200 and email the user. No row changed: the enrolment was replaced or already completed, return 409
+- If valid: enable and spend the code's step `s` in one write that names the secret you checked — `UPDATE two_factor SET enabled = true, last_used_step = $s WHERE user_id = $1 AND secret = $2 AND enabled = false AND (last_used_step IS NULL OR last_used_step < $s)` — in one transaction that first locks the user row and re-reads the calling session (gone means a password reset ended it: refuse), and that also signs out the user's other browsers, which were opened without the factor (the shorter list under **What a new password ends** in `SKILL.md`, Implementation Rules; the current session stays). Then return 200 and email the user. No row changed: the enrolment was replaced or already completed, return 409
 - Do not bump `authenticatedAt` here: a code from the factor being enrolled says nothing about who is enrolling it
 - If invalid: return 401
 
 **POST /api/auth/two-factor/disable**
 - Requires a session (an API key gets 403)
 - Body: `{ code }` — a current TOTP code or an unused backup code, so an owner who lost the device can still re-enrol. This is the step-up
-- Throttle per user with the limiter's atomic increment *before* comparing, spend the code as in `/challenge`, then in one transaction lock the user row, re-read the calling session (gone: refuse), delete the TwoFactor record, every TrustedDevice row and the user's other sessions, and email the user
+- Throttle per user with the limiter's atomic increment *before* comparing, spend the code as in `/challenge`, then in one transaction lock the user row, re-read the calling session (gone: refuse), delete the TwoFactor record, and sign out the user's other browsers (the shorter list under **What a new password ends** in `SKILL.md`, Implementation Rules). Codes and links count too: with the factor gone, a device code approved earlier would redeem to a full session. Then email the user
 - Return 200
 
 **POST /api/auth/two-factor/challenge**
@@ -105,7 +105,7 @@ Every endpoint except `/two-factor/challenge` must reject sessions where `twoFac
 - The raw token lives only in its own `HttpOnly; Secure; SameSite=Lax` cookie. Never use a boolean or a self-contained signed cookie: nothing could revoke it
 - Check it in `completeSignIn`, after the primary factor, with one write that also rotates it: `UPDATE trusted_device SET token_hash = $new WHERE token_hash = $old AND user_id = $userId AND expires_at > now() RETURNING expires_at`. The user id comes from the proven sign-in, never from the cookie, or one user's trusted browser skips 2FA for another. Keep the original `expiresAt`, so trust ends 30 days after the last real second factor instead of renewing itself forever
 - Trust skips the sign-in challenge only, never a step-up
-- Delete **all** the user's rows on `/disable`, password change or reset, and sign-out-everywhere
+- `revokeAccess` and `signOutOthers` (**What a new password ends** in `SKILL.md`, Implementation Rules) delete **all** the user's rows, so every request that calls one of them does
 
 ## Implementation Rules
 

@@ -11,9 +11,9 @@ None — this is a validation step wherever a password is set.
 Add password breach checking as a validation step in:
 - **POST /api/auth/sign-up** — before creating the user, and before anything depends on whether the address is taken, so the 400 is the same for new and registered addresses
 - **POST /api/auth/password-reset/confirm** — after the token was looked up and found valid, **before it is consumed**: a breached password must not burn the link. Reset is where a compromised account picks its next password, so it is the last place to skip this (better-auth's plugin covers its reset paths by default)
-- **Password change** — before updating the password (if implemented)
+- **POST /api/auth/change-password** (if built) — after the current password was verified, before the transaction that writes the new one
 
-Order in every one of them: validate the password's shape → (reset only) look the token up → breach check → hash → open the transaction. The external call and the slow hash never run inside a transaction or after a single-use credential has been spent. If the reset uses a typed code instead of a link, looking it up is itself a guess: reserve an attempt first (`references/features/email-otp.md`).
+Order in every one of them: validate the password's shape → (reset) look the token up, (change) verify the current password → breach check → hash → open the transaction. The external call and the slow hash never run inside a transaction or after a single-use credential has been spent. If the reset uses a typed code instead of a link, looking it up is itself a guess: reserve an attempt first (`references/features/email-otp.md`).
 
 ## How It Works (k-Anonymity API)
 

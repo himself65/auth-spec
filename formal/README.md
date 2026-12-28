@@ -13,7 +13,7 @@ node formal/compare.mjs
 node --test formal/flows.test.mjs
 ```
 
-The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows.
+The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows, and that it notices when a lock, a second look or a delete is taken out of `flows.json`.
 
 ```bash
 node formal/prove.mjs
@@ -23,7 +23,7 @@ This one is about any number of requests. It needs [Lean 4](https://lean-lang.or
 
 ## What it covers
 
-**Requests:** password sign-in, completing a 2FA challenge, magic-link sign-in, confirming an email, password reset, password change, ban, sign-out, sending each of the three links, and asking for and confirming another email address.
+**Requests:** password sign-in, completing a 2FA challenge, magic-link sign-in, confirming an email, password reset, password change, ban, sign-out, asking for a reset link, for a magic link or, when the first confirmation link was lost, for one that sets a new password, and asking for and confirming another email address.
 
 **Rules**, each an invariant at the end of the file:
 
@@ -31,6 +31,7 @@ This one is about any number of requests. It needs [Lean 4](https://lean-lang.or
 - A link works only while the account has the address it was sent for.
 - A banned user has no session, and a completed ban stays.
 - When the owner claims a row that somebody else may have made, nothing planted on it is left.
+- Once somebody has asked for another confirmation mail, no link is left that would confirm the password already on the row.
 - One live link per purpose; a link or challenge works once, only for its own purpose, and is spent only together with what it was for.
 - With 2FA on, only the second factor gives a full session.
 - No deadlock.
@@ -43,7 +44,7 @@ A request can also die at any step.
 - **PostgreSQL at READ COMMITTED only.** At REPEATABLE READ a reset can miss a session that a sign-in inserted while the reset waited for the lock. MySQL and SQLite lock differently.
 - **One connection per transaction.** If all requests share a single database connection, no lock keeps them apart.
 - **A few requests, one user.** The model does not exclude races that need more at once. The proof does, for the rules it covers.
-- **Not modelled:** sign-up, passkeys, OAuth, email and SMS codes, signing in on a trusted device, deleting the account, expiry, links or sessions kept in KV.
+- **Not modelled:** sign-up, passkeys, API keys, OAuth, email and SMS codes, phone numbers, handoff and device codes, invitations, signing in on a trusted device, deleting the account, expiry, links or sessions kept in KV.
 - **Not everything it uses is needed.** It passes with `FOR UPDATE` in place of `FOR NO KEY UPDATE` too; that choice is about not blocking unrelated inserts.
 - **Nothing about usefulness.** A sign-in that answers "ok" without creating a session breaks no rule.
 - **Nothing about waiting.** A steady stream of sign-ins can delay a ban, and the model does not notice.
@@ -67,10 +68,12 @@ What the proof does not say:
 
 - **The same limits as the model** on the design versus the code, PostgreSQL at READ COMMITTED, one connection per transaction, and usefulness.
 - **How PostgreSQL works is assumed.** A statement is one step here. Only a `delete` can begin earlier: it waits for whoever holds a row it saw, and misses rows that were stored meanwhile. Locks are on the user row and on rows that a request locks, spends or deletes; that a new row also locks the rows it refers to is left out. The model has the finer picture. A step after the lock must be a statement of its own: rows joined into the locking `SELECT` are older than the lock.
-- **Only what a revocation ends.** `flows.json` says which kinds those are. If a reset leaves a kind alone, a row made from a row of that kind is not followed back to the old password.
-- **Not every request.** `flows.json` lacks sign-up and its verification link, emailed and SMS codes, phone numbers, handoff and device codes, API keys, and organizations.
-- **Not the end of a single grant.** Disconnecting an app, and a code or refresh token that is used twice, end one grant and its tokens. `flows.json` does not have these, nor access tokens as a kind of their own.
-- **Not deadlocks, 2FA being skipped, planted credentials, or links to an old address.** Those are the model's.
+- **Only what a revocation ends.** `flows.json` says which kinds those are, and why it leaves the others. If a reset leaves a kind alone, a row made from a row of that kind is not followed back to the old password.
+- **Not every request.** `flows.json` lacks sign-up, usernames, a password reset by SMS, and deleting the account.
+- **Not organizations.** The map is about one user, and an organization is shared by several. An invitation is in it as a row of whoever sent it. The lock on the organization, roles, removing a member, the last owner and auto-join are not.
+- **Not the end of a single row.** Only `delete` ends a kind, and it ends all rows of it. Sign-out, an API key that is revoked, and a passkey or linked account that is removed are in the map, but nothing checks that what was made with that one row ends too. The second look at the passkey in a sign-in is tried only against a claim, which deletes them all. Revoking another session by its id, disconnecting an app, and a code or refresh token that is used twice are missing, as are access tokens.
+- **Not what is no kind.** The second factor itself, passkey challenges, attempt counters, the list of unlinked providers, and whether a sign-in is recent enough. So nothing notices when "turn off 2FA" does not look at the session again.
+- **Not deadlocks, 2FA being skipped, which rows have to be claimed, or links to an old address.** Those are the model's.
 - **The rule is enough, not necessary.** A request can break it and still be safe.
 
 ## Changing it

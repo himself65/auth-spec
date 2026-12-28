@@ -1,8 +1,9 @@
 // The flow checker of the find-auth-races skill, on what compare.mjs cannot check against the model.
 //   node --test formal/flows.test.mjs
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { test } from "node:test";
-import { checkMap } from "../skills/find-auth-races/scripts/check-flows.mjs";
+import { checkMap, explore, parseMap } from "../skills/find-auth-races/scripts/check-flows.mjs";
 
 const found = (requests, kinds = {}) => checkMap({ kinds, requests }).problems.map((p) => `${p.rule} ${p.kind}: ${p.requests.join(" + ")}`);
 const RESET = { ends: ["password", "session"], steps: ["begin", "lock user", "replace password", "delete session", "commit"] };
@@ -172,4 +173,34 @@ test("proves nothing about a token when its grant is locked too weakly, stays wi
     steps: ["read grant", "begin", "lock user for no key update", "delete other grant", "delete token", "delete session", "commit"] } }), /without holding the lock/);
   assert.match(why({ refresh: { steps: ["read token", "read grant", "begin", "check grant for update", "insert token", "commit"] } }),
     /^refresh: "insert token" without looking at the token again under the lock/);
+});
+
+// prove.mjs says that nothing is wrong with flows.json. This says that it would notice.
+test("every one of these steps in flows.json is needed", () => {
+  const design = JSON.parse(fs.readFileSync(new URL("flows.json", import.meta.url), "utf8"));
+  const without = [
+    ["did not get the confirmation link", "lock user for no key update", "reset password", "deadlock null"],
+    ["ask for an emailed code", "lock user for no key update", "confirm the other email, signed out", "deadlock null"],
+    ["SMS code", "lock user for no key update", "remove the number", "deadlock null"],
+    ["remove the number", "delete phone_code", null, "survives phone_code"],
+    ["add or change the number", "delete handoff_code", null, "survives handoff_code"],
+    ["emailed code, address never verified", "delete passkey", null, "survives passkey"],
+    ["hand off to the desktop app", "check session for share", "reset password", "opened-late handoff_code"],
+    ["claim a device code", "lock user for share", "reset password", "opened-late device_claim"],
+    ["passkey", "check passkey for no key update", "magic link, address never verified", "opened-late session"],
+    ["passkey", "check user", "ban", "alive-after-disable session"],
+    ["linked account", "check linked_account for share", "reset password, address never verified", "opened-late session"],
+    ["link a provider", "check session for share", "reset password, address never verified", "opened-late linked_account"],
+    ["create an API key", "lock user for no key update", "reset password, address never verified", "opened-late api_key"],
+    ["invite to an organization", "check session for share", "reset password", "opened-late invitation"],
+  ];
+  for (const [name, step, other, expected] of without) {
+    const steps = design.requests[name].steps;
+    assert.ok(steps.includes(step), `${name}: ${step}`);
+    const map = { ...design, requests: { ...design.requests, [name]: { ...design.requests[name], steps: steps.filter((s) => s !== step) } } };
+    const names = other ? [name, other] : [name];
+    assert.deepEqual(explore(parseMap(design), names).problems, [], names.join(" + "));
+    const rules = explore(parseMap(map), names).problems.map((p) => `${p.rule} ${p.kind || null}`);
+    assert.ok(rules.includes(expected), `${names.join(" + ")} without "${step}": ${rules.join(", ") || "nothing"}`);
+  }
 });
