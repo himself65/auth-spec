@@ -337,7 +337,7 @@ export function provenKinds({ kinds, requests }) {
   for (let before = -1; before !== Object.keys(why).length;) {
     before = Object.keys(why).length;
     for (const request of all) {
-      const broken = followsRule(request, covered(), tied);
+      const broken = followsRule(request, covered(), tied, standIns({ requests }, covered()));
       if (broken) drop(broken.kinds, `${request.name}: ${broken.reason}`);
     }
   }
@@ -345,15 +345,35 @@ export function provenKinds({ kinds, requests }) {
 }
 
 /**
+ * Pairs [k, g]: some request stores a k under the lock on the g it rests on, without the lock on the user row, and that
+ * is as good, because every request that ends all k ends all g too, and deletes every g before it deletes the k.
+ */
+export function standIns({ requests }, covered) {
+  const all = Object.values(requests);
+  const first = (request, kind) => request.steps.findIndex((s) => ["delete", "replace"].includes(s.op) && s.kind === kind);
+  const pairs = all.filter((r) => !r.steps.some((s) => s.op === "lock-user")).flatMap((r) =>
+    r.steps.flatMap(({ op, kind: k }, i) => (op !== "insert" && op !== "replace" ? []
+      : r.steps.slice(0, i).filter(locksRow).map(({ kind: g }) => [k, g]))));
+  return pairs.filter(([k, g], i) => covered.includes(k) && covered.includes(g) && i === pairs.findIndex((p) => p[0] === k && p[1] === g)
+    && all.every((r) => !r.ends.includes(k) || (r.ends.includes(g) && !r.keeps.includes(g) && first(r, g) < first(r, k))));
+}
+
+/** The step finds a row and keeps others from deleting it. "for key share" does not, when a row is ended by an UPDATE. */
+const locksRow = ({ op, mode }) => op === "use" || (op === "check" && Boolean(mode) && mode !== "KS");
+
+/**
  * The rule, step by step. Returns the first step that breaks it for one of the `covered` kinds. It may be stricter than
  * the proof, never laxer. "delete one" plays no part: whatever it does, it opens nothing and does not end a whole kind.
+ * `pairs` are the stand-ins for the lock on the user row, see above.
  */
-export function followsRule(request, covered, tied) {
+export function followsRule(request, covered, tied, pairs = []) {
   const ends = request.ends.filter((k) => covered.includes(k));
   const disables = request.steps.some((s) => s.op === "disable-user");
   const seen = new Set(); // read so far
-  let lock = null, open = false, sure, deleted, active, disabled, done = false;
-  const reset = () => { lock = null; sure = new Set(); deleted = new Set(); active = disabled = false; };
+  // held: for each kind of which it holds the row it rests on, the kinds it has looked at again since.
+  let lock = null, open = false, sure, held, made, deleted, active, disabled, done = false;
+  const reset = () => { lock = null; sure = new Set(); held = new Map(); made = new Set(); deleted = new Set(); active = disabled = false; };
+  const standsIn = (kind) => pairs.filter(([k]) => k === kind).map(([, g]) => g);
   const broken = (kinds, reason) => ({ kinds, reason });
   reset();
   if (disables && ends.some((k) => request.keeps.includes(k))) return broken(ends, "disables the account but keeps something open");
@@ -375,19 +395,29 @@ export function followsRule(request, covered, tied) {
       active = false;
       disabled = true;
     }
-    if (lock && (op === "check" || op === "use" || (op === "read" && !seen.has(kind)) || step.cas)) sure.add(kind);
+    if (open && locksRow(step) && (op === "use" || seen.has(kind)) && !made.has(kind) && !held.has(kind)) held.set(kind, new Set());
+    if (op === "check" || op === "use" || (op === "read" && !seen.has(kind)) || step.cas) {
+      if (lock) sure.add(kind);
+      for (const looked of held.values()) looked.add(kind);
+    }
     if (op === "read" || op === "use") seen.add(kind);
-    if (lock === "alone" && (op === "replace" || (op === "delete" && (!step.other || request.keeps.includes(kind))))) deleted.add(kind);
+    if (lock === "alone" && (op === "replace" || (op === "delete" && (!step.other || request.keeps.includes(kind))))
+      && standsIn(kind).every((g) => deleted.has(g) && !request.keeps.includes(g))) deleted.add(kind);
     if ((op === "insert" || op === "replace") && covered.includes(kind)) {
       const basis = [...seen].filter((b) => tied(b, kind));
       const lost = basis.find((b) => !covered.includes(b));
-      const unsure = basis.find((b) => !sure.has(b));
-      if (!lock) return broken([kind], `"${step.text}" without holding the lock on the user row`);
       if (lost) return broken([kind], `"${step.text}" rests on ${lost}, which is not covered`);
-      if (unsure) return broken([kind], `"${step.text}" without looking at the ${unsure} again under the lock`);
-      if (request.closes.includes(kind) && !active) return broken([kind], `"${step.text}" without "check user" under the lock`);
       if (disables && ends.includes(kind)) return broken([kind], `"${step.text}" in the request that disables the account`);
+      const rows = standsIn(kind).filter((g) => held.has(g));
+      if (!rows.some((g) => basis.every((b) => held.get(g).has(b)))) {
+        const unsure = basis.find((b) => !(lock ? sure : held.get(rows[0]))?.has(b));
+        if (!lock && !rows.length) return broken([kind], `"${step.text}" without holding the lock on the user row${held.size
+          ? `, and not every request that ends ${kind} ends every ${[...held.keys()][0]} first` : ""}`);
+        if (unsure) return broken([kind], `"${step.text}" without looking at the ${unsure} again under the lock`);
+        if (request.closes.includes(kind) && !active) return broken([kind], `"${step.text}" without "check user" under the lock`);
+      }
     }
+    if (op === "insert" || op === "replace") made.add(kind);
     if (op === "commit") {
       if (ends.length && lock !== "alone") return broken(ends, "ends access without locking the user row first");
       const left = ends.filter((k) => !deleted.has(k));

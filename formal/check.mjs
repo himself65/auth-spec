@@ -15,7 +15,7 @@ const FAULTS = [
   "reset-without-user-lock", "reset-deletes-no-links", "reset-spares-magic-links",
   "claim-without-strip", "link-purpose-ignored", "ban-deletes-first",
   "trust-after-commit", "reset-spares-devices", "change-link-without-session-check",
-  "change-password-without-recheck",
+  "change-password-without-recheck", "resend-mails-confirmation", "resend-spares-first-link",
 ];
 const runs = [
   { name: "the design, 2 requests", faults: [] },

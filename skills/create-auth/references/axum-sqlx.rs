@@ -215,6 +215,38 @@ impl AuthState {
         self.send_mail(email, "Confirm your email address", text).await
     }
 
+    // Mails the owner of an unconfirmed address a link to choose a password, and returns false if
+    // no unconfirmed account holds the address. It is a password-reset link, never a second
+    // confirmation link: a stranger may have signed up with this address first, and a confirmation
+    // would activate the stranger's password, while the reset replaces it. For the same reason the
+    // first confirmation link stops working here.
+    async fn send_finish_sign_up_link(&self, email: &str) -> Result<bool, BoxError> {
+        let mut tx = self.pool.begin_with(BEGIN).await?;
+        // The lock and the check are one statement: if a confirmation holds the row, this waits
+        // for it and then finds no unconfirmed row.
+        let row = sqlx::query_as::<_, (String,)>(
+            "SELECT id FROM users WHERE email = $1 AND email_verified = false FOR NO KEY UPDATE"
+        )
+        .bind(email)
+        .fetch_optional(&mut *tx).await?;
+        let Some((user_id,)) = row else { return Ok(false) };
+
+        sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND purpose = $2")
+            .bind(&user_id).bind(PURPOSE_VERIFY_EMAIL)
+            .execute(&mut *tx).await?;
+        let raw_token = issue_verification_token(
+            &mut tx, &user_id, email, PURPOSE_PASSWORD_RESET, Duration::minutes(PASSWORD_RESET_DURATION_MINUTES),
+        ).await?;
+        tx.commit().await?; // before the mail: no lock or connection is held while the provider is slow
+
+        let link = self.token_link("reset-password", &raw_token);
+        let text = format!(
+            "Someone signed up with this address. If that was you, choose a password to finish signing up:\n{link}\nIf it was not you, ignore this mail."
+        );
+        self.send_mail(email, "Finish signing up", text).await?;
+        Ok(true)
+    }
+
     // The address to record on a session, or None when it is unknown. Behind a proxy that is
     // the single header the proxy overwrites, never the first entry of X-Forwarded-For: a
     // proxy that appends leaves that entry exactly as the client sent it.
@@ -472,6 +504,11 @@ enum SignInMethod<'a> {
 // adds. None means refused — the user is gone, or the credential changed while it was being
 // verified — and is answered like a wrong password.
 //
+// `authenticated_at` is the current time, except for a handoff or device code: that proves nothing
+// new, so it passes the value of the session that issued or approved the code, or an old stolen
+// session would make itself a fresh one. A handoff code also keeps the expiry of the session that
+// issued it: add a parameter for that with the feature.
+//
 // It runs in the caller's transaction. Whatever else opens the account, such as a trusted device
 // or a handoff code, is inserted by the caller after this returns and before the commit; a
 // sign-in by a mailed link or code consumes it in the same transaction, before this. The token
@@ -480,6 +517,7 @@ async fn complete_sign_in(
     conn: &mut PgConnection,
     user_id: &str,
     method: SignInMethod<'_>,
+    authenticated_at: DateTime<Utc>,
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<Option<(User, String)>, sqlx::Error> {
@@ -494,6 +532,11 @@ async fn complete_sign_in(
     // This core build has no ban flag. If you add one, refuse a banned user here, and in
     // get_session too: it must answer 401 for a session the ban failed to delete.
 
+    // Every method looks at the row that proved the sign-in again here, under the lock, and
+    // refuses if it is gone or belongs to someone else. This build has only passwords: a provider
+    // sign-in re-reads its accounts row FOR SHARE, a passkey does its conditional counter update,
+    // and each variant carries what names the row. A link or code consumed in this transaction
+    // needs nothing more.
     match method {
         // The hash was read before a slow verification, and a password reset may have
         // committed since; its DELETE FROM sessions cannot remove a session that does not
@@ -514,7 +557,7 @@ async fn complete_sign_in(
     // Nor does it have 2FA; if the user has it on and `method` does not already satisfy it,
     // return a challenge here and insert no session.
 
-    let token = create_session(conn, &user.id, ip_address, user_agent).await?;
+    let token = create_session(conn, &user.id, authenticated_at, ip_address, user_agent).await?;
     Ok(Some((user, token)))
 }
 
@@ -523,17 +566,18 @@ async fn complete_sign_in(
 async fn create_session(
     conn: &mut PgConnection,
     user_id: &str,
+    authenticated_at: DateTime<Utc>,
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<String, sqlx::Error> {
     let token = generate_token();
     let now = Utc::now();
     sqlx::query(
-        "INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)"
+        "INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, expires_at, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
     )
     .bind(Uuid::new_v4().to_string()).bind(user_id).bind(hash_token(&token))
     .bind(ip_address).bind(user_agent)
-    .bind(now + Duration::days(SESSION_DURATION_DAYS)).bind(now)
+    .bind(now + Duration::days(SESSION_DURATION_DAYS)).bind(authenticated_at).bind(now)
     .execute(conn).await?;
     Ok(token)
 }
@@ -562,10 +606,12 @@ async fn sign_up(State(state): State<AuthState>, JsonBody(req): JsonBody<SignUpR
             state.send_verify_email_link(&email, &raw_token).await
         }),
         // Tell the mailbox, not the caller, or an owner who forgot about the account waits for
-        // a link that never comes. Point to the reset, never to a new confirmation link: on a
-        // row nobody confirmed, a stranger may have chosen the password, and only the reset
-        // replaces it.
+        // a link that never comes. If nobody has confirmed the account yet, the mail is the link
+        // to finish signing up instead.
         Err(err) if is_duplicate_email(&err) => in_background("sign-up duplicate notice", async move {
+            if state.send_finish_sign_up_link(&email).await? {
+                return Ok(());
+            }
             let text = "Someone tried to sign up with this address, but it already has an account. \
                         If it was you, sign in, or reset your password if that does not work. \
                         Otherwise ignore this mail.";
@@ -642,8 +688,8 @@ async fn sign_in(
     let password_matches = verify_password(&req.password, hash);
 
     // An unconfirmed address gets the same 401 as a wrong password: "confirm your email first"
-    // would answer the question sign-up refuses to. The sign-in page shows its "resend
-    // confirmation" link to everyone instead.
+    // would answer the question sign-up refuses to. The sign-in page shows everyone a "did not get
+    // the link?" action instead, which calls /verify-email/send.
     let (user_id, verified_hash) = match credential {
         Some((user_id, true, hash)) if password_matches => (user_id, hash),
         _ => return error_json(StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
@@ -653,7 +699,7 @@ async fn sign_in(
     let ip_address = state.client_ip(&headers, addr);
     let signed_in = async {
         let mut tx = state.pool.begin_with(BEGIN).await?;
-        let signed_in = complete_sign_in(&mut tx, &user_id, method, ip_address, extract_user_agent(&headers)).await?;
+        let signed_in = complete_sign_in(&mut tx, &user_id, method, Utc::now(), ip_address, extract_user_agent(&headers)).await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(signed_in)
     };
@@ -708,8 +754,11 @@ async fn sign_out(State(state): State<AuthState>, headers: HeaderMap) -> Respons
     Json(SuccessResponse { success: true }).into_response()
 }
 
-// Sign-up issues the first link itself; this route exists for resends.
-// Rate limit it per address and per IP (3 per hour is reasonable) — it sends mail on demand.
+// For people whose confirmation link is lost or expired. Sign-up issues the only one; this route
+// mails a link to choose a password instead (see send_finish_sign_up_link). Rate limit it per
+// address and per IP (3 per hour is reasonable) — it sends mail on demand — in a bucket of its
+// own: it mails nothing to a confirmed address, so sharing one with /password-reset/request would
+// let a stranger use up the owner's resets unnoticed.
 async fn verify_email_send(
     State(state): State<AuthState>,
     JsonBody(req): JsonBody<VerifyEmailSendRequest>,
@@ -718,18 +767,9 @@ async fn verify_email_send(
 
     // Always the same 200, sent without waiting for the lookup: a response that varied with
     // it, in content, status or time, would tell which addresses have an account.
-    in_background("verify-email link", async move {
-        let row = sqlx::query_as::<_, (String,)>("SELECT id FROM users WHERE email = $1 AND email_verified = false")
-            .bind(&email)
-            .fetch_optional(&state.pool).await?;
-        let Some((user_id,)) = row else { return Ok(()) };
-
-        let mut tx = state.pool.begin_with(BEGIN).await?;
-        let raw_token = issue_verification_token(
-            &mut tx, &user_id, &email, PURPOSE_VERIFY_EMAIL, Duration::hours(VERIFY_EMAIL_DURATION_HOURS),
-        ).await?;
-        tx.commit().await?; // before the mail: no lock or connection is held while the provider is slow
-        state.send_verify_email_link(&email, &raw_token).await
+    in_background("finish-sign-up link", async move {
+        state.send_finish_sign_up_link(&email).await?;
+        Ok(())
     });
 
     Json(SuccessResponse { success: true }).into_response()
@@ -771,9 +811,9 @@ async fn confirm_email(pool: &PgPool, token_hash: &str) -> Result<bool, sqlx::Er
     // means the address changed after the link went out: discard the proof, but still commit,
     // because a spent link is never revived.
     //
-    // No credential strip here. This link was issued by the very sign-up that set the
-    // password, so it confirms that password rather than adopting a stranger's — unlike a
-    // magic link, which anyone may request for any address.
+    // No credential strip here. This link was mailed by the very sign-up that set the
+    // password, and by nothing else, so it confirms that password rather than adopting a
+    // stranger's — unlike a magic link, which anyone may request for any address.
     let updated = sqlx::query("UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2")
         .bind(&user_id).bind(&email)
         .execute(&mut *tx).await?;
@@ -886,7 +926,9 @@ async fn reset_password(
     // strip below, and a row that is already verified must never be stripped because its
     // credentials belong to the owner who proved it. The address is bound too, exactly as in
     // /verify-email/confirm.
-    let claimed = sqlx::query("UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false")
+    //
+    // Whoever planted the row may have written its name and image, so both go too.
+    let claimed = sqlx::query("UPDATE users SET email_verified = true, name = NULL, image = NULL, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false")
         .bind(&user_id).bind(&email)
         .execute(&mut *tx).await?;
 
@@ -926,19 +968,25 @@ async fn reset_password(
     .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(password_hash).bind(Utc::now())
     .execute(&mut *tx).await?;
 
-    // A reset is the remedy for a compromised account, so the attacker's session must not
-    // survive it. Every session goes, and none is minted — the user signs in again.
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(&user_id)
-        .execute(&mut *tx).await?;
-
-    // So does everything else that leads back in without the new password. Here that is the
-    // user's other outstanding links; features add their own rows (trusted devices, pending
-    // 2FA challenges, OAuth codes and refresh tokens).
-    sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL")
-        .bind(&user_id)
-        .execute(&mut *tx).await?;
+    // A reset is the remedy for a compromised account, so whatever leads back in without the new
+    // password dies with it. No session is minted: the user signs in again.
+    revoke_access(&mut tx, &user_id).await?;
 
     tx.commit().await?;
     Ok(Some(email))
+}
+
+// Ends everything that opens the account without its new password. Call it with the user row
+// locked, after the credential is written. A password change (which keeps the calling session), a
+// ban and any other credential strip must call it too, never a list of their own: the row one of
+// them forgot is the way back in. Each feature you install adds its rows here, between the two
+// deletes; "What a new password ends" in SKILL.md has the list and its order. Sessions go last.
+async fn revoke_access(conn: &mut PgConnection, user_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *conn).await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn).await?;
+    Ok(())
 }

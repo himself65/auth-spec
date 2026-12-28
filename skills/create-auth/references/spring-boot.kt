@@ -157,6 +157,14 @@ interface UserRepository : JpaRepository<User, String> {
     @Query("select id, email, name from users where id = :id for no key update", nativeQuery = true)
     fun lockForUpdate(@Param("id") id: String): LockedUser?
 
+    // The lock and the check are one statement: if a confirmation holds the row, this waits for
+    // it and then finds no unconfirmed row
+    @Query(
+        "select id, email, name from users where email = :email and email_verified = false for no key update",
+        nativeQuery = true,
+    )
+    fun lockUnconfirmedByEmail(@Param("email") email: String): LockedUser?
+
     // Records a proof and authorizes nothing, so the guard names the address the token
     // was issued for and deliberately leaves email_verified out: two honest confirmations
     // of the same unchanged address must not conflict.
@@ -168,10 +176,10 @@ interface UserRepository : JpaRepository<User, String> {
     // Winning this flip is what authorizes the credential strip, so email_verified *is*
     // in the guard: it serializes concurrent proofs to exactly one stripper, and a row
     // that is already verified — whose credentials belong to the owner who proved it —
-    // never matches.
+    // never matches. Whoever planted the row may have written its name and image, so both go too.
     @Modifying
     @Transactional
-    @Query("update User u set u.emailVerified = true, u.updatedAt = :now where u.id = :id and u.email = :email and u.emailVerified = false")
+    @Query("update User u set u.emailVerified = true, u.name = null, u.image = null, u.updatedAt = :now where u.id = :id and u.email = :email and u.emailVerified = false")
     fun claimUnverified(@Param("id") id: String, @Param("email") email: String, @Param("now") now: Instant): Int
 }
 
@@ -186,9 +194,9 @@ interface SessionRepository : JpaRepository<Session, String> {
     @Query("delete from Session s where s.tokenHash = :tokenHash")
     fun deleteByTokenHash(@Param("tokenHash") tokenHash: String): Int
 
-    // flushAutomatically: credential first, sessions last is the order every transaction that
-    // revokes sessions keeps. Hibernate would otherwise write the credential at commit, after
-    // this delete.
+    // flushAutomatically, here and on deleteUnspentByUserId: credential first, sessions last is the
+    // order every transaction that revokes sessions keeps. Hibernate would otherwise write the
+    // credential at commit, after these deletes.
     @Modifying(flushAutomatically = true)
     @Transactional
     @Query("delete from Session s where s.userId = :userId")
@@ -219,7 +227,7 @@ interface VerificationTokenRepository : JpaRepository<VerificationToken, String>
     @Query("delete from VerificationToken t where t.userId = :userId and t.purpose = :purpose")
     fun deleteByUserIdAndPurpose(@Param("userId") userId: String, @Param("purpose") purpose: String): Int
 
-    @Modifying
+    @Modifying(flushAutomatically = true)
     @Transactional
     @Query("delete from VerificationToken t where t.userId = :userId and t.consumedAt is null")
     fun deleteUnspentByUserId(@Param("userId") userId: String): Int
@@ -383,6 +391,10 @@ class AuthController(
     private fun passwordResetText(rawToken: String): String =
         "Choose a new password: $baseUrl/reset-password?token=$rawToken"
 
+    private fun finishSignUpText(rawToken: String): String =
+        "Someone signed up with this address. If that was you, choose a password to finish signing up: " +
+            "$baseUrl/reset-password?token=$rawToken\nIf it was not you, ignore this mail."
+
     // Everything that happens for some addresses only goes through here: off the response path,
     // failures logged and never returned, so neither time nor status says which addresses have
     // an account.
@@ -394,36 +406,47 @@ class AuthController(
         }
     }
 
-    private fun mailTokenIfRegistered(email: String, purpose: String, ttl: Duration) =
-        inBackground("Mailing a $purpose link") {
-            val user = userRepo.findByEmail(email)
-            if (user != null && !(purpose == purposeVerifyEmail && user.emailVerified)) {
-                val (raw, token) = newVerificationToken(user.id, user.email, purpose, ttl)
-                // One outstanding token per purpose: issuing a new one retires the old. The mail
-                // goes out only after this has committed. Without the lock, two overlapping
-                // requests each miss the other's token and leave two working links, and a
-                // request can deadlock with a reset.
-                tx.executeWithoutResult {
-                    userRepo.lockForUpdate(user.id)
-                    tokenRepo.deleteByUserIdAndPurpose(user.id, purpose)
-                    tokenRepo.save(token)
-                }
-                if (purpose == purposePasswordReset) {
-                    mailer?.send(user.email, "Reset your password", passwordResetText(raw))
-                } else {
-                    mailer?.send(user.email, "Confirm your email", verifyEmailText(raw))
-                }
+    // One outstanding reset link per user: issuing a new one retires the old. Call it in a
+    // transaction, and mail the raw value it returns only after the commit. It locks the user row
+    // first: without that, two overlapping requests each miss the other's token and leave two
+    // working links, and a request can deadlock with a reset.
+    private fun issueResetToken(userId: String, email: String): String {
+        val (raw, token) = newVerificationToken(userId, email, purposePasswordReset, passwordResetTokenTtl)
+        userRepo.lockForUpdate(userId)
+        tokenRepo.deleteByUserIdAndPurpose(userId, purposePasswordReset)
+        tokenRepo.save(token)
+        return raw
+    }
+
+    // Mails the owner of an unconfirmed address a link to choose a password, and returns false if no
+    // unconfirmed account holds the address. It is a password-reset link, never a second confirmation
+    // link: a stranger may have signed up with this address first, and a confirmation would activate
+    // the stranger's password, while the reset replaces it. For the same reason the first
+    // confirmation link stops working here. Call it inside inBackground.
+    private fun mailFinishSignUpLink(email: String): Boolean {
+        val raw = tx.execute {
+            userRepo.lockUnconfirmedByEmail(email)?.let { user ->
+                tokenRepo.deleteByUserIdAndPurpose(user.id, purposeVerifyEmail)
+                issueResetToken(user.id, email)
             }
-        }
+        } ?: return false
+        mailer?.send(email, "Finish signing up", finishSignUpText(raw))
+        return true
+    }
 
     // The only place a Session is minted; every sign-in method added later ends here too. Runs
     // in the caller's transaction, and the caller answers after the commit. Null means refused:
     // return the generic 401.
+    // Leave authenticatedAt out, except for a handoff or device code: that proves nothing new, so it
+    // passes the value of the session that issued or approved the code, or an old stolen session
+    // would make itself a fresh one. A handoff code also keeps the expiry of the session that issued
+    // it: add a parameter for that with the feature.
     private fun completeSignIn(
         userId: String,
         method: String,
         request: HttpServletRequest,
         verifiedHash: String? = null,
+        authenticatedAt: Instant? = null,
     ): AuthResponse? {
         // Lock the user row, then the credential row. A password reset takes the user row first too:
         // either it commits first and we see its result, or it waits for our commit and deletes
@@ -434,6 +457,11 @@ class AuthController(
         // delete dies on its next request.
         val user = userRepo.lockForShare(userId) ?: return null
 
+        // Every method looks at the row that proved the sign-in again here, under the lock, and
+        // refuses if it is gone or belongs to someone else. This build has only passwords: a
+        // provider sign-in re-reads its accounts row FOR SHARE, a passkey does its conditional
+        // counter update, and each needs an argument that names the row, as verifiedHash does here.
+        // A link or code consumed in this transaction needs nothing more.
         if (verifiedHash != null && accountRepo.lockPasswordHash(userId) != verifiedHash) return null
 
         // No second factor in this build. When there is one, and `method` does not already
@@ -447,7 +475,7 @@ class AuthController(
             ipAddress = clientIp(request),
             userAgent = request.getHeader("User-Agent"),
             expiresAt = now.plus(sessionDuration, ChronoUnit.DAYS),
-            authenticatedAt = now,
+            authenticatedAt = authenticatedAt ?: now,
         ))
         return AuthResponse(user = UserResponse(user.id, user.email, user.name), token = token)
     }
@@ -494,9 +522,10 @@ class AuthController(
             // a 500: an outage reported as "check your email" creates nothing.
             if (!isUniqueViolation(e, "users_email_key")) throw e
             // Tell the owner, or someone who forgot they have an account waits for a
-            // confirmation link that never comes
+            // confirmation link that never comes. If nobody has confirmed the account yet, the mail
+            // is the link to finish signing up instead.
             inBackground("Mailing an existing-account notice") {
-                mailer?.send(
+                if (!mailFinishSignUpLink(email)) mailer?.send(
                     email,
                     "You already have an account",
                     "Someone, perhaps you, tried to sign up with this address. It already has an account: " +
@@ -525,8 +554,8 @@ class AuthController(
 
         // One answer for every refusal. An unconfirmed address is refused like a wrong password,
         // before any further work: a distinct reply would tell whoever just signed up with it
-        // whether that sign-up created the account. The sign-in page shows everyone a "resend
-        // confirmation" link instead (POST /verify-email/send).
+        // whether that sign-up created the account. The sign-in page shows everyone a "did not get the
+        // link?" action instead (POST /verify-email/send).
         if (credential == null || storedHash == null || !matches || !credential.emailVerified) {
             throw invalidCredentials()
         }
@@ -571,10 +600,15 @@ class AuthController(
         return StatusResponse(true)
     }
 
-    // Rate limit this per address and per IP (3 per hour is reasonable) — it sends mail on demand
+    // For people whose confirmation link is lost or expired. Sign-up issues the only one; this mails a
+    // link to choose a password instead (see mailFinishSignUpLink). Rate limit this per address and
+    // per IP (3 per hour is reasonable) — it sends mail on demand — in a bucket of its own: it mails
+    // nothing to a confirmed address, so sharing one with password-reset/request would let a stranger
+    // use up the owner's resets unnoticed
     @PostMapping("/verify-email/send")
     fun sendVerifyEmail(@RequestBody req: VerifyEmailSendRequest): StatusResponse {
-        mailTokenIfRegistered(normalizeEmail(req.email), purposeVerifyEmail, verifyEmailTokenTtl)
+        val email = normalizeEmail(req.email)
+        inBackground("Mailing a finish-sign-up link") { mailFinishSignUpLink(email) }
 
         // Same response whether or not the address has an account: this endpoint must
         // not reveal which addresses are registered
@@ -611,15 +645,22 @@ class AuthController(
             throw invalidToken()
         }
 
-        // No credential strip here: this link was issued by the very sign-up that set the
-        // password, so it confirms that password rather than adopting a stranger's
+        // No credential strip here: this link was mailed by the very sign-up that set the password,
+        // and by nothing else, so it confirms that password rather than adopting a stranger's
         return StatusResponse(true)
     }
 
     // Rate limit per address and per IP, as with verify-email/send
     @PostMapping("/password-reset/request")
     fun requestPasswordReset(@RequestBody req: PasswordResetRequest): StatusResponse {
-        mailTokenIfRegistered(normalizeEmail(req.email), purposePasswordReset, passwordResetTokenTtl)
+        val email = normalizeEmail(req.email)
+        inBackground("Mailing a $purposePasswordReset link") {
+            val user = userRepo.findByEmail(email)
+            if (user != null) {
+                val raw = tx.execute { issueResetToken(user.id, email) }!!
+                mailer?.send(email, "Reset your password", passwordResetText(raw))
+            }
+        }
 
         return StatusResponse(true)
     }
@@ -698,12 +739,20 @@ class AuthController(
             }
         }
 
-        // A reset is the remedy for a compromised account, so every session dies with it
-        // — the strip's sessions included — and none is minted: the user signs in again. Links
-        // still unspent go too, and so does anything a feature adds that lets someone back in
-        // without the new password (trusted devices, refresh tokens, pending 2FA challenges).
-        sessionRepo.deleteByUserId(token.userId)
-        tokenRepo.deleteUnspentByUserId(token.userId)
+        // A reset is the remedy for a compromised account, so whatever leads back in without the new
+        // password dies with it. No session is minted: the user signs in again.
+        revokeAccess(token.userId)
         return true
+    }
+
+    // Ends everything that opens the account without its new password. Call it in a transaction, with
+    // the user row locked, after the credential is written. A password change (which keeps the calling
+    // session), a ban and any other credential strip must call it too, never a list of their own: the
+    // row one of them forgot is the way back in. Each feature you install adds its rows here, between
+    // the two deletes; "What a new password ends" in SKILL.md has the list and its order. Sessions go
+    // last.
+    private fun revokeAccess(userId: String) {
+        tokenRepo.deleteUnspentByUserId(userId)
+        sessionRepo.deleteByUserId(userId)
     }
 }

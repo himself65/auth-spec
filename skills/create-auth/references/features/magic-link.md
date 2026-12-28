@@ -26,7 +26,7 @@ Passwordless authentication via emailed one-time links.
 **POST /api/auth/magic-link/verify**
 - Body: `{ token }`
 - Hash the presented token (SHA-256) and look up by `tokenHash`; verify not expired
-- The rest is one transaction that locks the user row before it touches the link, in the order given under **Signing in with a mailed link or a code** (`SKILL.md`, Implementation Rules). A link consumed in a write of its own lets the new session outlive a password reset
+- The rest is one transaction that locks the user row, found by the token's `email`, before it touches the link, in the order given under **Signing in with a mailed link or a code** (`SKILL.md`, Implementation Rules). A link consumed in a write of its own lets the new session outlive a password reset
 - **Consume atomically** (conditional delete gated on affected rows — see `references/pitfalls/single-use-token-race.md`); concurrent redemptions of the same link must mint at most one session
 - If consumed and no User exists for this email: create User + Account (providerId: "magic-link", accountId: the user's id, not the address, which can change hands) with `emailVerified = true`
 - If consumed and a User already exists with `emailVerified = false` **and has proven no other identifier** (`phoneVerified` false): that row may have been planted by someone who never proved control of the address — claim and strip it (see `references/pitfalls/pre-account-hijack-strip.md`), then create Account (providerId: "magic-link"). If it already carries a verified phone it is an established account, not a plant: return the generic 401 and let the owner attach the address from an authenticated session
@@ -40,7 +40,7 @@ Passwordless authentication via emailed one-time links.
 - Store only the SHA-256 hash at rest (see Token Generation & Storage below); look up by hash at verify time
 - Each token is single-use — consume with one conditional write (affected-rows check), never find-then-delete
 - Delete all previous tokens for the same email when generating a new one, in one transaction that first locks the user row if there is one. Otherwise two overlapping sends leave two live links
-- A completed password reset deletes this address's unspent links. Without that, a link somebody copied from the mailbox earlier still signs them in after the reset
+- `revokeAccess` (**What a new password ends** in `SKILL.md`) deletes this address's unspent links, and so does a change of address for the old one. Without that, a link somebody copied from the mailbox earlier still signs them in
 - Keep tokens unredeemable by any other flow: this feature's own table (as above), or — if they share a verification table or the KV cache with OAuth state, reset tokens or challenges — a consumer-supplied `magic-link:` prefix or `purpose` match on every lookup. An OAuth `state` accepted here is a sign-in as any user (better-auth GHSA-965c-763c-88jm; see `references/pitfalls/cross-purpose-token-confusion.md`)
 - Do not reveal in error messages whether the email exists
 - On successful verification, resolve the User through the shared sign-up gate in `SKILL.md`'s Implementation Rules rather than inserting one here; if it permits a new account, create User + Account (providerId: "magic-link") with `emailVerified = true`

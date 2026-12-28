@@ -112,6 +112,7 @@ Trust == Scan("trust device", "KS", "refuse")      \* "remember this device" was
 Claim ==
   << Scan("claim unverified user", "NKU", "ok"),
      Scan("strip credentials",     "U",   "ok"),
+     Scan("strip links",           "U",   "ok"),
      Scan("strip sessions",        "U",   "ok") >>
 
 (* The sign-in transaction, up to its last two steps.                      *)
@@ -120,10 +121,10 @@ LockActive(mode) ==
 
 ResetWrites ==
   Claim \o << Scan("write new hash", "NKU", "ok") >>
-ResetRevokes ==
-  << Scan("delete sessions", "U", "ok"),
-     Scan("delete tokens",   "U", "ok"),
-     Scan("delete devices",  "U", "ok") >>
+Revokes ==
+  << Scan("delete tokens",   "U", "ok"),
+     Scan("delete devices",  "U", "ok"),
+     Scan("delete sessions", "U", "ok") >>
 
 Issue(purpose) ==
   IF Has("issue-without-transaction")
@@ -178,16 +179,18 @@ Program(k) ==
          \o (IF Has("reset-without-user-lock") THEN <<>>
              ELSE << Scan("lock user", "NKU", "refuse") >>)
          \o << Scan("consume token", "NKU", "refuse") >>
-         \o (IF Has("reset-revokes-first") THEN ResetRevokes \o ResetWrites
-             ELSE ResetWrites \o ResetRevokes)
+         \o (IF Has("reset-revokes-first") THEN Revokes \o ResetWrites
+             ELSE ResetWrites \o Revokes)
          \o << Commit >>
     [] k = "ban" ->
          IF Has("ban-deletes-first")
-         THEN << Begin, Scan("delete sessions", "U", "ok"), Scan("set banned", "NKU", "refuse"), Commit >>
-         ELSE << Begin, Scan("lock user", "NKU", "refuse"),
-                 Scan("set banned", "NKU", "refuse"), Scan("delete sessions", "U", "ok"), Commit >>
+         THEN << Begin >> \o Revokes \o << Scan("set banned", "NKU", "refuse"), Commit >>
+         ELSE << Begin, Scan("lock user", "NKU", "refuse"), Scan("set banned", "NKU", "refuse") >>
+              \o Revokes \o << Commit >>
     [] k = "sign-out"    -> << Scan("delete own session", "U", "ok") >>   \* one row, no user lock
-    [] k = "send-verify" -> Issue("verify")
+    [] k = "send-verify" ->       \* the first link is lost: mail one that sets a new password
+         << Read("user for verify"), Begin, Scan("lock unverified user", "NKU", "refuse"),
+            Scan("delete old links", "U", "ok"), Scan("insert link", "KS", "refuse"), Commit >>
     [] k = "send-reset"  -> Issue("reset")
     [] k = "send-magic"  -> Issue("magic")
     [] k = "send-change" ->       \* the caller asks to move the account to another address
@@ -198,17 +201,18 @@ Program(k) ==
     [] k = "change-email" ->
          << Read("change token"), Begin, Scan("lock user", "NKU", "refuse"),
             Scan("consume token", "NKU", "refuse"), Scan("move address", "U", "refuse"),
-            Scan("delete sessions", "U", "ok"), Scan("delete tokens", "U", "ok"), Commit >>
+            Scan("delete tokens", "U", "ok"), Scan("delete devices", "U", "ok"),
+            Scan("delete sessions", "U", "ok"), Commit >>
     [] k = "change-password" ->
          << Read("own session"), Begin, Scan("lock user", "NKU", "refuse") >>
          \o (IF Has("change-password-without-recheck") THEN << >>
              ELSE << Scan("hash is unchanged", "S", "refuse"), Scan("own session is live", "S", "refuse") >>)
-         \o << Scan("write new hash", "NKU", "ok"), Scan("delete other sessions", "U", "ok"),
-               Scan("delete tokens", "U", "ok"), Scan("delete devices", "U", "ok"), Commit >>
+         \o << Scan("write new hash", "NKU", "ok"), Scan("delete tokens", "U", "ok"),
+               Scan("delete devices", "U", "ok"), Scan("delete other sessions", "U", "ok"), Commit >>
 
 Purpose(k) ==
-  CASE k \in {"send-verify", "verify-email"} -> "verify"
-    [] k \in {"send-reset", "reset"}         -> "reset"
+  CASE k = "verify-email" \/ (k = "send-verify" /\ Has("resend-mails-confirmation")) -> "verify"
+    [] k \in {"send-verify", "send-reset", "reset"} -> "reset"
     [] k \in {"send-magic", "magic-link"}    -> "magic"
     [] k \in {"send-change", "change-email"} -> "change"
     [] OTHER                                 -> "none"
@@ -240,6 +244,7 @@ Match(p, name, v) ==
       t == loc[p].link
   IN CASE name \in {"mint", "insert link", "trust device", "move address"} -> {User}
        [] name = "lock user" -> IF SameAddress(v, t) THEN {User} ELSE {}
+       [] name = "lock unverified user" -> IF v[User].verified THEN {} ELSE {User}
        [] name = "lock active user" -> IF v[User].banned \/ ~SameAddress(v, t) THEN {} ELSE {User}
        [] name = "own session is live" -> IF v[OldSes] # None THEN {OldSes} ELSE {}
        [] name = "hash is unchanged" ->
@@ -253,6 +258,9 @@ Match(p, name, v) ==
        [] name = "strip credentials" ->
             IF loc[p].claimed /\ ~Has("claim-without-strip")
             THEN {r \in {Acct, Planted} : v[r] # None} ELSE {}
+       [] name = "strip links" ->
+            IF loc[p].claimed /\ ~Has("claim-without-strip")
+            THEN {r \in Rows : IsTok(r) /\ v[r] # None /\ v[r].live} ELSE {}
        [] name = "strip sessions" ->
             IF loc[p].claimed /\ ~Has("claim-without-strip")
             THEN {r \in Rows : IsSes(r) /\ v[r] # None} ELSE {}
@@ -268,7 +276,9 @@ Match(p, name, v) ==
                           /\ ~Has("reset-deletes-no-links")
                           /\ ~(Has("reset-spares-magic-links") /\ v[r].purpose = "magic")}
        [] name = "delete old links" ->
-            {r \in Rows : IsTok(r) /\ v[r] # None /\ v[r].purpose = Purpose(k)}
+            {r \in Rows : /\ IsTok(r) /\ v[r] # None
+                          /\ \/ v[r].purpose = Purpose(k)
+                             \/ k = "send-verify" /\ v[r].purpose = "verify" /\ ~Has("resend-spares-first-link")}
 
 (* What it writes, once it holds a lock on every row in hit.               *)
 Writes(p, name, hit, v) ==
@@ -297,7 +307,7 @@ Writes(p, name, hit, v) ==
             \* moves the account: it goes where the caller says, so it is as old as their session.
             Tok(p) :> [purpose |-> Purpose(k), live |-> TRUE, addr |-> loc[p].addr,
                        epoch |-> IF k = "send-change" THEN loc[p].epoch ELSE v[Epoch].last]
-       [] name \in {"strip credentials", "strip sessions", "consume challenge", "delete sessions",
+       [] name \in {"strip credentials", "strip links", "strip sessions", "consume challenge", "delete sessions",
                     "delete own session", "delete tokens", "delete old links", "delete devices"} -> [r \in hit |-> None]
        [] OTHER -> << >>
 
@@ -515,11 +525,17 @@ OldAddressIsPowerless == \A p \in P : res[p] = "ok" => ~loc[p].astray
 (* is not a claim: it confirms the password of its own sign-up.)           *)
 NothingPlantedSurvivesClaim ==
   db[User].claimed => /\ db[Planted] = None /\ db[OldSes] = None
+                      /\ Links \cap {VerifyTok, ResetTok, MagicTok, ChangeTok} = {}
                       /\ (db[Acct] = None \/ db[Acct].hash # 0)
 
 (* Both of these proofs come through the mailbox, so they verify it.       *)
 MailboxProofVerifies ==
   (db[Epoch].last # 0 \/ \E p \in P : kind[p] = "magic-link" /\ res[p] = "ok") => db[User].verified
+
+(* Whoever asks for another link may not be the one who chose the password *)
+(* on the row, so no link that would confirm it is left.                   *)
+ResendConfirmsNothing ==
+  (\E p \in P : kind[p] = "send-verify" /\ res[p] = "ok") => \A t \in Links : db[t].purpose # "verify"
 
 BanTakesEffect == \A p \in P : (kind[p] = "ban" /\ res[p] = "ok") => db[User].banned
 

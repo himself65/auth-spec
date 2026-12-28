@@ -1,11 +1,30 @@
 {
-  "about": "What the create-auth skill says these requests do, as a flow map. formal/README.md lists the ones that are missing. When a rule about locking or revoking changes there, change it here and run formal/prove.mjs. oauth_grant is the row of the authorization code: it stays when the code is spent, and every token names it.",
+  "about": [
+    "What the create-auth skill says these requests do, as a flow map. formal/README.md lists the ones that are missing.",
+    "When a rule about locking or revoking changes there, change it here and run formal/prove.mjs.",
+    "A lock is the weakest one the text allows. A session is read again 'for share' where the text says so.",
+    "email_link moves the account to another address; verify_link confirms the address it was made with. The second lock in 'confirm the other email' is the UPDATE of the address.",
+    "An upsert that replaces a code is written as delete and insert.",
+    "device_claim is a device code the user has opened, device_code one they have approved.",
+    "Whoever redeems a code reads the session that issued or approved it. Here any session will do, which tries more orders than can happen, not fewer.",
+    "oauth_grant is the row of the authorization code: it stays when the code is spent, and every token names it.",
+    "An invitation belongs to the user who sent it."
+  ],
   "kinds": {
     "password": {},
     "challenge": { "once": true },
     "reset_link": { "once": true },
     "magic_link": { "once": true },
-    "email_link": { "once": true }
+    "email_link": { "once": true },
+    "verify_link": { "once": true },
+    "email_code": { "once": true },
+    "phone_code": { "once": true },
+    "attach_code": { "once": true },
+    "handoff_code": { "once": true },
+    "device_claim": { "once": true },
+    "device_code": { "once": true },
+    "invitation": { "once": true },
+    "phone_number": { "on": "user" }
   },
   "requests": {
     "sign-in": {
@@ -26,166 +45,566 @@
         "check password for share", "use trusted_device", "insert trusted_device", "insert session", "commit"
       ]
     },
-    "2FA challenge, trust this device": {
+    "sign-in for the desktop app": {
+      "steps": [
+        "read password", "begin", "lock user for share", "check user", "check password for share", "insert session",
+        "insert handoff_code", "commit"
+      ]
+    },
+    "2FA challenge for the desktop app, trust this device": {
       "steps": [
         "read challenge", "begin", "lock user for share", "check user", "use challenge", "insert session",
-        "insert trusted_device", "commit"
+        "insert trusted_device", "insert handoff_code", "commit"
+      ]
+    },
+    "magic link": {
+      "steps": [
+        "read magic_link", "begin", "lock user for no key update", "use magic_link", "check user", "insert session",
+        "commit"
+      ]
+    },
+    "emailed code": {
+      "steps": [
+        "read email_code", "begin", "lock user for no key update", "use email_code", "check user", "insert session",
+        "commit"
+      ]
+    },
+    "SMS code": {
+      "steps": [
+        "read phone_number", "read phone_code", "begin", "lock user for no key update", "check phone_number",
+        "use phone_code", "check user", "insert session", "commit"
+      ]
+    },
+    "passkey": {
+      "steps": [
+        "read passkey", "begin", "lock user for share", "check passkey for no key update", "check user",
+        "insert session", "commit"
+      ]
+    },
+    "linked account": {
+      "steps": [
+        "read linked_account", "begin", "lock user for share", "check user", "check linked_account for share",
+        "insert session", "commit"
+      ]
+    },
+    "provider with the same verified email": {
+      "steps": [
+        "begin", "lock user for no key update", "insert linked_account", "check user", "insert session", "commit"
+      ]
+    },
+    "magic link, 2FA on": {
+      "steps": [
+        "read magic_link", "begin", "lock user for no key update", "use magic_link", "check user", "insert challenge",
+        "commit"
+      ]
+    },
+    "emailed code, 2FA on": {
+      "steps": [
+        "read email_code", "begin", "lock user for no key update", "use email_code", "check user", "insert challenge",
+        "commit"
+      ]
+    },
+    "SMS code, 2FA on": {
+      "steps": [
+        "read phone_number", "read phone_code", "begin", "lock user for no key update", "check phone_number",
+        "use phone_code", "check user", "insert challenge", "commit"
+      ]
+    },
+    "linked account, 2FA on": {
+      "steps": [
+        "read linked_account", "begin", "lock user for share", "check user", "check linked_account for share",
+        "insert challenge", "commit"
+      ]
+    },
+    "provider with the same verified email, 2FA on": {
+      "steps": [
+        "begin", "lock user for no key update", "insert linked_account", "check user", "insert challenge", "commit"
+      ]
+    },
+    "magic link, address never verified": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "passkey", "api_key",
+        "linked_account", "invitation", "oauth_grant", "refresh_token"
+      ],
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "phone_number": "a row with a proven number is not claimed"
+      },
+      "steps": [
+        "read magic_link", "begin", "lock user for no key update", "use magic_link", "delete password",
+        "delete linked_account", "delete passkey", "delete api_key", "delete reset_link", "delete email_link",
+        "delete verify_link", "delete magic_link", "delete email_code", "delete phone_code", "delete handoff_code",
+        "delete device_claim", "delete device_code", "delete trusted_device", "delete challenge", "delete invitation",
+        "delete oauth_grant", "delete refresh_token", "delete session", "check user", "insert session", "commit"
+      ]
+    },
+    "emailed code, address never verified": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "passkey", "api_key",
+        "linked_account", "invitation", "oauth_grant", "refresh_token"
+      ],
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "phone_number": "a row with a proven number is not claimed"
+      },
+      "steps": [
+        "read email_code", "begin", "lock user for no key update", "use email_code", "delete password",
+        "delete linked_account", "delete passkey", "delete api_key", "delete reset_link", "delete email_link",
+        "delete verify_link", "delete magic_link", "delete email_code", "delete phone_code", "delete handoff_code",
+        "delete device_claim", "delete device_code", "delete trusted_device", "delete challenge", "delete invitation",
+        "delete oauth_grant", "delete refresh_token", "delete session", "check user", "insert session", "commit"
+      ]
+    },
+    "provider with the same email, address never verified": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "passkey", "api_key",
+        "linked_account", "invitation", "oauth_grant", "refresh_token"
+      ],
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "phone_number": "a row with a proven number is not claimed"
+      },
+      "steps": [
+        "begin", "lock user for no key update", "delete password", "delete linked_account", "delete passkey",
+        "delete api_key", "delete reset_link", "delete email_link", "delete verify_link", "delete magic_link",
+        "delete email_code", "delete phone_code", "delete handoff_code", "delete device_claim", "delete device_code",
+        "delete trusted_device", "delete challenge", "delete invitation", "delete oauth_grant", "delete refresh_token",
+        "delete session", "insert linked_account", "check user", "insert session", "commit"
+      ]
+    },
+    "hand off to the desktop app": {
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share", "insert handoff_code",
+        "commit"
+      ]
+    },
+    "redeem a handoff code": {
+      "steps": [
+        "read handoff_code", "read session", "begin", "lock user for share", "check user", "check session for share",
+        "use handoff_code", "insert session", "commit"
+      ]
+    },
+    "claim a device code": {
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share", "insert device_claim",
+        "commit"
+      ]
+    },
+    "approve a device code": {
+      "steps": [
+        "read session", "read device_claim", "begin", "lock user for share", "check user", "check session for share",
+        "use device_claim", "insert device_code", "commit"
+      ]
+    },
+    "redeem a device code": {
+      "steps": [
+        "read device_code", "read session", "begin", "lock user for share", "check user", "check session for share",
+        "use device_code", "insert session", "commit"
+      ]
+    },
+    "redeem a handoff code, 2FA on": {
+      "steps": [
+        "read handoff_code", "read session", "begin", "lock user for share", "check user", "check session for share",
+        "use handoff_code", "insert challenge", "commit"
+      ]
+    },
+    "redeem a device code, 2FA on": {
+      "steps": [
+        "read device_code", "read session", "begin", "lock user for share", "check user", "check session for share",
+        "use device_code", "insert challenge", "commit"
       ]
     },
     "turn on 2FA": {
-      "ends": ["session", "challenge"],
+      "ends": ["session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code"],
       "keeps": ["session"],
       "leaves": {
         "password": "asks for the factor from now on",
         "reset_link": "opens no session",
         "magic_link": "asks for the factor from now on",
-        "email_link": "opens no session",
-        "trusted_device": "none can exist without the factor",
+        "verify_link": "opens no session",
+        "email_code": "asks for the factor from now on",
+        "phone_code": "same",
+        "attach_code": "adds a number only from a signed-in session",
         "passkey": "is two factors by itself",
+        "api_key": "not a signed-in browser",
+        "linked_account": "asks for the factor from now on",
+        "phone_number": "same",
+        "invitation": "opens an organization, not this account",
         "oauth_grant": "opens only what the user approved",
         "refresh_token": "same"
       },
       "steps": [
         "read session", "begin", "lock user for no key update", "check session", "delete challenge",
-        "delete other session", "commit"
+        "delete trusted_device", "delete email_link", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete other session", "commit"
       ]
     },
     "turn off 2FA": {
-      "ends": ["session", "challenge", "trusted_device"],
+      "ends": ["session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code"],
       "keeps": ["session"],
       "leaves": {
         "password": "does not rest on the factor",
-        "reset_link": "does not rest on the factor",
-        "magic_link": "does not rest on the factor",
-        "email_link": "does not rest on the factor",
-        "passkey": "does not rest on the factor",
-        "oauth_grant": "does not rest on the factor",
-        "refresh_token": "does not rest on the factor"
+        "reset_link": "same",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "phone_code": "same",
+        "attach_code": "same",
+        "passkey": "same",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "same",
+        "invitation": "same",
+        "oauth_grant": "same",
+        "refresh_token": "same"
       },
       "steps": [
-        "read session", "begin", "lock user for no key update", "check session", "delete trusted_device",
-        "delete challenge", "delete other session", "commit"
+        "read session", "begin", "lock user for no key update", "check session", "delete challenge",
+        "delete trusted_device", "delete email_link", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete other session", "commit"
       ]
     },
     "sign out everywhere else": {
-      "ends": ["session", "challenge", "trusted_device"],
+      "ends": ["session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code"],
       "keeps": ["session"],
       "leaves": {
         "password": "not a signed-in browser",
-        "reset_link": "not a signed-in browser",
-        "magic_link": "not a signed-in browser",
-        "email_link": "not a signed-in browser",
+        "reset_link": "same",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "phone_code": "same",
+        "attach_code": "adds a number only from a signed-in session",
         "passkey": "not a signed-in browser",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "same",
+        "invitation": "opens an organization, not this account",
         "oauth_grant": "not a signed-in browser",
-        "refresh_token": "not a signed-in browser"
+        "refresh_token": "same"
       },
       "steps": [
-        "read session", "begin", "lock user for no key update", "check session", "delete trusted_device",
-        "delete challenge", "delete other session", "commit"
+        "read session", "begin", "lock user for no key update", "check session", "delete challenge",
+        "delete trusted_device", "delete email_link", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete other session", "commit"
       ]
     },
-    "magic link or code": {
+    "sign out": { "steps": ["read session", "delete one session"] },
+    "forgot password": {
+      "steps": ["begin", "lock user for no key update", "delete reset_link", "insert reset_link", "commit"]
+    },
+    "did not get the confirmation link": {
       "steps": [
-        "read magic_link", "begin", "lock user for no key update", "check user", "use magic_link", "insert session",
+        "begin", "lock user for no key update", "delete verify_link", "delete reset_link", "insert reset_link", "commit"
+      ]
+    },
+    "confirm the sign-up address": {
+      "steps": ["read verify_link", "begin", "lock user for no key update", "use verify_link", "commit"]
+    },
+    "ask for a magic link": {
+      "steps": ["begin", "lock user for no key update", "delete magic_link", "insert magic_link", "commit"]
+    },
+    "ask for an emailed code": {
+      "steps": ["begin", "lock user for no key update", "delete email_code", "insert email_code", "commit"]
+    },
+    "ask for an SMS code": {
+      "steps": ["begin", "lock user for no key update", "delete phone_code", "insert phone_code", "commit"]
+    },
+    "ask to add a number": {
+      "steps": ["read session", "begin", "lock user for no key update", "check session", "insert attach_code", "commit"]
+    },
+    "add or change the number": {
+      "ends": [
+        "session", "challenge", "email_link", "phone_code", "trusted_device", "handoff_code", "device_claim",
+        "device_code", "phone_number"
+      ],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "a way in of its own",
+        "reset_link": "goes to the mailbox",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "a way in of its own",
+        "api_key": "same",
+        "linked_account": "same",
+        "invitation": "opens an organization, not this account",
+        "oauth_grant": "opens only what the user approved",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "read attach_code", "use attach_code", "begin", "lock user for update", "check session",
+        "replace phone_number", "delete phone_code", "delete challenge", "delete trusted_device", "delete email_link",
+        "delete handoff_code", "delete device_claim", "delete device_code", "delete other session", "commit"
+      ]
+    },
+    "remove the number": {
+      "ends": [
+        "session", "challenge", "email_link", "phone_code", "trusted_device", "handoff_code", "device_claim",
+        "device_code", "phone_number"
+      ],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "a way in of its own",
+        "reset_link": "goes to the mailbox",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "a way in of its own",
+        "api_key": "same",
+        "linked_account": "same",
+        "invitation": "opens an organization, not this account",
+        "oauth_grant": "opens only what the user approved",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "begin", "lock user for update", "check session", "delete phone_number", "delete phone_code",
+        "delete challenge", "delete trusted_device", "delete email_link", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete other session", "commit"
+      ]
+    },
+    "enrol a passkey": {
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share", "insert passkey",
         "commit"
       ]
     },
-    "forgot password": { "steps": [
-  "begin", "lock user for no key update", "delete reset_link", "insert reset_link", "commit"
-] },
-    "ask for a magic link": { "steps": [
-  "begin", "lock user for no key update", "delete magic_link", "insert magic_link", "commit"
-] },
-    "enrol a passkey": {
-      "steps": ["read session", "begin", "lock user for no key update", "check session", "insert passkey", "commit"]
+    "remove a passkey": {
+      "ends": ["session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "a way in of its own",
+        "reset_link": "goes to the mailbox",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "phone_code": "goes to the number",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "only this one goes, by its id",
+        "api_key": "a way in of its own",
+        "linked_account": "same",
+        "phone_number": "same",
+        "invitation": "opens an organization, not this account",
+        "oauth_grant": "opens only what the user approved",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "read passkey", "begin", "lock user for no key update", "check session for share",
+        "delete one passkey", "delete challenge", "delete trusted_device", "delete email_link", "delete handoff_code",
+        "delete device_claim", "delete device_code", "delete other session", "commit"
+      ]
     },
+    "link a provider": {
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share",
+        "insert linked_account", "commit"
+      ]
+    },
+    "unlink a provider": {
+      "ends": ["session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "a way in of its own",
+        "reset_link": "goes to the mailbox",
+        "magic_link": "same",
+        "verify_link": "same",
+        "email_code": "same",
+        "phone_code": "goes to the number",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "a way in of its own",
+        "api_key": "same",
+        "linked_account": "only this one goes, by its id",
+        "phone_number": "a way in of its own",
+        "invitation": "opens an organization, not this account",
+        "oauth_grant": "opens only what the user approved",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "read linked_account", "begin", "lock user for no key update", "check session for share",
+        "delete one linked_account", "delete challenge", "delete trusted_device", "delete email_link",
+        "delete handoff_code", "delete device_claim", "delete device_code", "delete other session", "commit"
+      ]
+    },
+    "create an API key": {
+      "steps": [
+        "read session", "begin", "lock user for no key update", "check user", "check session for share",
+        "insert api_key", "commit"
+      ]
+    },
+    "rotate an API key": {
+      "steps": [
+        "read session", "read api_key", "begin", "lock user for no key update", "check user", "check session for share",
+        "use api_key", "insert api_key", "commit"
+      ]
+    },
+    "revoke an API key": { "steps": ["read session", "read api_key", "delete one api_key"] },
     "ask for another email": {
       "steps": [
-        "read session", "begin", "lock user for no key update", "check session", "delete email_link",
-        "insert email_link", "commit"
+        "read session", "begin", "lock user for no key update", "check user", "check session for share",
+        "delete email_link", "insert email_link", "commit"
       ]
     },
     "confirm the other email, signed in": {
-      "ends": ["session", "challenge", "reset_link", "magic_link", "email_link"],
+      "ends": [
+        "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code", "trusted_device",
+        "handoff_code", "device_claim", "device_code"
+      ],
       "keeps": ["session"],
       "leaves": {
         "password": "the account is the same",
-        "trusted_device": "same",
-        "passkey": "same",
+        "phone_code": "goes to the number, which stays",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "stays; the mail names it",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "the account is the same",
+        "invitation": "same",
         "oauth_grant": "same",
         "refresh_token": "same"
       },
       "steps": [
-        "read session", "read email_link", "begin", "lock user for update", "use email_link", "delete other session",
-        "delete challenge", "delete reset_link", "delete magic_link", "delete email_link", "commit"
+        "read session", "read email_link", "begin", "lock user for no key update", "use email_link",
+        "lock user for update", "delete reset_link", "delete email_link", "delete verify_link", "delete magic_link",
+        "delete email_code", "delete challenge", "delete trusted_device", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete other session", "commit"
       ]
     },
     "confirm the other email, signed out": {
-      "ends": ["session", "challenge", "reset_link", "magic_link", "email_link"],
+      "ends": [
+        "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code", "trusted_device",
+        "handoff_code", "device_claim", "device_code"
+      ],
       "leaves": {
         "password": "the account is the same",
-        "trusted_device": "same",
-        "passkey": "same",
+        "phone_code": "goes to the number, which stays",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "stays; the mail names it",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "the account is the same",
+        "invitation": "same",
         "oauth_grant": "same",
         "refresh_token": "same"
       },
       "steps": [
-        "read email_link", "begin", "lock user for update", "use email_link", "delete session", "delete challenge",
-        "delete reset_link", "delete magic_link", "delete email_link", "commit"
+        "read email_link", "begin", "lock user for no key update", "use email_link", "lock user for update",
+        "delete reset_link", "delete email_link", "delete verify_link", "delete magic_link", "delete email_code",
+        "delete challenge", "delete trusted_device", "delete handoff_code", "delete device_claim", "delete device_code",
+        "delete session", "commit"
       ]
     },
     "change password": {
       "ends": [
-        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "trusted_device", "oauth_grant",
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "invitation", "oauth_grant",
         "refresh_token"
       ],
       "keeps": ["session"],
-      "leaves": { "passkey": "only its owner could enrol it; the mail lists them" },
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "stays; the mail names it",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "same"
+      },
       "steps": [
         "read session", "read password", "begin", "lock user for no key update", "check session",
-        "replace password if unchanged", "delete challenge", "delete reset_link", "delete magic_link",
-        "delete email_link", "delete trusted_device", "delete oauth_grant", "delete refresh_token",
-        "delete other session", "commit"
+        "replace password if unchanged", "delete reset_link", "delete email_link", "delete verify_link",
+        "delete magic_link", "delete email_code", "delete phone_code", "delete handoff_code", "delete device_claim",
+        "delete device_code", "delete trusted_device", "delete challenge", "delete invitation", "delete oauth_grant",
+        "delete refresh_token", "delete other session", "commit"
       ]
     },
     "reset password": {
       "ends": [
-        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "trusted_device", "oauth_grant",
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "invitation", "oauth_grant",
         "refresh_token"
       ],
-      "leaves": { "passkey": "only its owner could enrol it; the mail lists them" },
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "stays; the mail names it",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "same"
+      },
       "steps": [
         "read reset_link", "begin", "lock user for no key update", "use reset_link", "replace password",
-        "delete challenge", "delete reset_link", "delete magic_link", "delete email_link", "delete trusted_device",
-        "delete oauth_grant", "delete refresh_token", "delete session", "commit"
+        "delete reset_link", "delete email_link", "delete verify_link", "delete magic_link", "delete email_code",
+        "delete phone_code", "delete handoff_code", "delete device_claim", "delete device_code",
+        "delete trusted_device", "delete challenge", "delete invitation", "delete oauth_grant", "delete refresh_token",
+        "delete session", "commit"
+      ]
+    },
+    "reset password, address never verified": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "verify_link", "email_code",
+        "phone_code", "trusted_device", "handoff_code", "device_claim", "device_code", "passkey", "api_key",
+        "linked_account", "invitation", "oauth_grant", "refresh_token"
+      ],
+      "leaves": {
+        "attach_code": "adds a number only from a signed-in session",
+        "phone_number": "a row with a proven number is not claimed"
+      },
+      "steps": [
+        "read reset_link", "begin", "lock user for no key update", "use reset_link", "delete password",
+        "delete linked_account", "delete passkey", "delete api_key", "replace password", "delete reset_link",
+        "delete email_link", "delete verify_link", "delete magic_link", "delete email_code", "delete phone_code",
+        "delete handoff_code", "delete device_claim", "delete device_code", "delete trusted_device", "delete challenge",
+        "delete invitation", "delete oauth_grant", "delete refresh_token", "delete session", "commit"
       ]
     },
     "ban": {
-      "ends": ["session", "challenge", "oauth_grant", "refresh_token"],
+      "ends": [
+        "session", "challenge", "email_link", "trusted_device", "handoff_code", "device_claim", "device_code",
+        "invitation", "oauth_grant", "refresh_token"
+      ],
       "leaves": {
         "password": "refused while the account is off",
-        "reset_link": "same",
-        "magic_link": "same",
-        "email_link": "same",
-        "trusted_device": "same",
-        "passkey": "same"
+        "reset_link": "deleted; a new one opens no session",
+        "magic_link": "deleted; a new one is refused while the account is off",
+        "verify_link": "deleted; opens no session",
+        "email_code": "deleted; a new one is refused while the account is off",
+        "phone_code": "same",
+        "attach_code": "adds a number only from a signed-in session",
+        "passkey": "refused while the account is off",
+        "api_key": "same",
+        "linked_account": "same",
+        "phone_number": "same"
       },
       "steps": [
-        "begin", "lock user for no key update", "disable user", "delete challenge", "delete oauth_grant",
-        "delete refresh_token", "delete session", "commit"
+        "begin", "lock user for no key update", "disable user", "delete reset_link", "delete email_link",
+        "delete verify_link", "delete magic_link", "delete email_code", "delete phone_code", "delete handoff_code",
+        "delete device_claim", "delete device_code", "delete trusted_device", "delete challenge", "delete invitation",
+        "delete oauth_grant", "delete refresh_token", "delete session", "commit"
       ]
     },
     "approve an OAuth client": {
-      "steps": ["read session", "begin", "lock user for share", "check user", "check session", "insert oauth_grant", "commit"]
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share", "insert oauth_grant",
+        "commit"
+      ]
     },
-    "exchange an OAuth code": { "steps": [
-  "read oauth_grant", "begin", "check oauth_grant for update", "insert refresh_token", "commit"
-] },
+    "exchange an OAuth code": {
+      "steps": ["read oauth_grant", "begin", "check oauth_grant for update", "insert refresh_token", "commit"]
+    },
     "refresh": {
       "steps": [
         "read refresh_token", "read oauth_grant", "begin", "check oauth_grant for update", "use refresh_token",
         "insert refresh_token", "commit"
       ]
-    }
+    },
+    "invite to an organization": {
+      "steps": [
+        "read session", "begin", "lock user for share", "check user", "check session for share", "insert invitation",
+        "commit"
+      ]
+    },
+    "somebody accepts the invitation": { "steps": ["read invitation", "begin", "use invitation", "commit"] }
   }
 }

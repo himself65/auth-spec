@@ -219,6 +219,17 @@ async def send_mail(to: str, subject: str, text: str) -> None:
         logger.exception("Sending %r failed", subject)
 
 
+async def send_finish_sign_up_link(email: str, token: str) -> None:
+    # A password-reset token under another wording, so it opens the same page
+    await send_mail(
+        email,
+        "Choose a password to finish signing up",
+        "Choose a password to finish signing up: "
+        f"{APP_BASE_URL}/reset-password?token={token}\n"
+        "If you did not sign up, ignore this mail.",
+    )
+
+
 async def send_verification_link(email: str, purpose: str, token: str) -> None:
     # The emailed link is the only place the raw token is allowed to exist; the database
     # holds nothing but its SHA-256.
@@ -281,6 +292,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db import SessionLocal, describe_error, get_db
 from mailer import (
     send_existing_account_notice,
+    send_finish_sign_up_link,
     send_password_changed_notice,
     send_verification_link,
 )
@@ -393,7 +405,15 @@ def new_verification_token(
     )
 
 
-async def mail_token_if_registered(email: str, purpose: str, duration: timedelta) -> None:
+async def mail_password_link(email: str, finish_sign_up: bool = False) -> bool:
+    """Mail a link to choose a password, and return whether one was issued.
+
+    finish_sign_up is for an address that nobody has confirmed yet: it retires the confirmation
+    link too, and does nothing for a confirmed address. Such an address never gets another
+    confirmation link, because whoever asks may not be the one whose password is on the row. A
+    stranger may have signed up with it before its owner did, and confirming would activate the
+    stranger's password; the reset replaces it and strips the row.
+    """
     # A BackgroundTasks job: the lookup, the insert and the mail all happen after the
     # response, so neither their time nor their failure can say whether the address has an
     # account. The request's own db session is closed by then; open a new one.
@@ -406,25 +426,42 @@ async def mail_token_if_registered(email: str, purpose: str, duration: timedelta
                 select(User).where(User.email == email).with_for_update(key_share=True)
             )
             user = result.scalar_one_or_none()
-            if not user or (purpose == "verify-email" and user.email_verified):
-                return
+            if not user or (finish_sign_up and user.email_verified):
+                return False
 
-            # One outstanding token per purpose — issuing a new one retires the old
+            # One outstanding link — issuing a new one retires the old
+            retired = ["password-reset"]
+            if finish_sign_up:
+                retired.append("verify-email")
             await db.execute(
                 delete(VerificationToken).where(
                     VerificationToken.user_id == user.id,
-                    VerificationToken.purpose == purpose,
+                    VerificationToken.purpose.in_(retired),
                 )
             )
-            raw, verification = new_verification_token(user.id, user.email, purpose, duration)
+            raw, verification = new_verification_token(
+                user.id, user.email, "password-reset", PASSWORD_RESET_DURATION
+            )
             db.add(verification)
             await db.commit()
     except Exception as exc:
         # Token not stored, so there is nothing to mail
-        logger.error("Issuing a %s token failed: %s", purpose, describe_error(exc))
-        return
+        logger.error("Issuing a password-reset token failed: %s", describe_error(exc))
+        return False
 
-    await send_verification_link(user.email, purpose, raw)
+    if finish_sign_up:
+        await send_finish_sign_up_link(user.email, raw)
+    else:
+        await send_verification_link(user.email, "password-reset", raw)
+    return True
+
+
+async def mail_duplicate_sign_up(email: str) -> None:
+    # Someone who has an account hears so, or they wait for a confirmation link that never
+    # comes. An address nobody has confirmed gets the link that finishes the sign-up instead. If
+    # that link could not be stored, the notice goes out: it holds no link and is still true.
+    if not await mail_password_link(email, finish_sign_up=True):
+        await send_existing_account_notice(email)
 
 
 async def lock_user(db: AsyncSession, user_id: str) -> str | None:
@@ -437,17 +474,42 @@ async def lock_user(db: AsyncSession, user_id: str) -> str | None:
     return result.scalar_one_or_none()
 
 
+async def revoke_access(db: AsyncSession, user_id: str) -> None:
+    """End what could let someone back in without the new password, sessions last.
+
+    Call it after lock_user and the credential write, in the same transaction. A password change
+    (which keeps the calling session), a ban and any other credential strip call it too, once the
+    build has them: with a list of their own, the row that one list forgot is the way back in.
+    Each installed feature adds its rows above the sessions, in the order of "What a new password
+    ends" in SKILL.md, which also says what a verified account keeps.
+    """
+    await db.execute(
+        delete(VerificationToken).where(
+            VerificationToken.user_id == user_id,
+            VerificationToken.consumed_at.is_(None),
+        )
+    )
+    await db.execute(delete(Session).where(Session.user_id == user_id))
+
+
 async def complete_sign_in(
     db: AsyncSession,
     request: Request,
     user_id: str,
     method: str,
     verified_hash: str | None = None,
+    authenticated_at: datetime | None = None,
 ) -> AuthResponse | None:
     """The only place a Session is minted; every sign-in method added later ends here too.
 
     Runs in the caller's transaction, which the caller commits before it answers. None means
     refused: roll back and return the generic 401.
+
+    Pass authenticated_at only when redeeming a handoff or device code, with the value of the
+    session that issued or approved it. Redeeming proves nothing new: with the default, now, an
+    old stolen session would turn itself into a fresh one that may enrol a passkey. A handoff
+    code also keeps the expiry of the session that issued it: add a parameter for that with
+    the feature.
     """
     # Lock the user row, then the credential row. A password reset takes the user row first too:
     # either it commits first and we see its result, or it waits for our commit and deletes
@@ -466,6 +528,11 @@ async def complete_sign_in(
     if not user:
         return None
 
+    # Every method looks again, under the lock, at the row that proved it, and refuses if it is
+    # gone or belongs to someone else: a provider re-reads its Account FOR SHARE, a passkey does
+    # its conditional counter update (each needs an argument that names the row, as verified_hash
+    # does here). Otherwise a sign-in through a linked account that the owner has just removed
+    # still gets a session. A link or code consumed in this transaction needs nothing more.
     if verified_hash is not None:
         result = await db.execute(
             select(Account.password_hash)
@@ -487,7 +554,7 @@ async def complete_sign_in(
             expires_at=now + SESSION_DURATION,
             ip_address=client_ip(request),
             user_agent=request.headers.get("user-agent"),
-            authenticated_at=now,
+            authenticated_at=authenticated_at or now,
         )
     )
     return AuthResponse(user=UserResponse.model_validate(user), token=token)
@@ -522,7 +589,7 @@ async def sign_up(
         account_id=user.id,
         password_hash=hashed,
     )
-    # Nothing else in a password-only build ever sets email_verified, and a row that
+    # Only this link or a password reset sets email_verified in this build, and a row that
     # never proves an identifier is reaped — so sign-up issues the confirmation token
     # in the same transaction that creates the user
     raw, verification = new_verification_token(
@@ -538,9 +605,7 @@ async def sign_up(
         # end as a 500: an outage reported as "check your email" creates nothing.
         if not is_unique_violation(exc, "users_email_key"):
             raise
-        # Tell the owner, or someone who forgot they have an account waits for a
-        # confirmation link that never comes
-        background.add_task(send_existing_account_notice, email)
+        background.add_task(mail_duplicate_sign_up, email)
     else:
         background.add_task(send_verification_link, email, "verify-email", raw)
 
@@ -570,8 +635,8 @@ async def sign_in(req: SignInRequest, request: Request, db: AsyncSession = Depen
 
     # One answer for every refusal. An unconfirmed address is refused like a wrong password,
     # before any further work: a distinct reply would tell whoever just signed up with it
-    # whether that sign-up created the account. The sign-in page shows everyone a "resend
-    # confirmation" link instead (POST /verify-email/send).
+    # whether that sign-up created the account. The sign-in page shows everyone a "did not get
+    # the link?" action instead (POST /verify-email/send).
     if not row or not stored_hash or not matches or not row.email_verified:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
@@ -627,15 +692,16 @@ async def sign_out(
     return StatusResponse(success=True)
 
 
-# Rate limit this per address and per IP (3/hour is reasonable) — it sends mail on demand.
+# Sign-up mails the only confirmation link; this route is for people whose link is lost or
+# expired. Rate limit it per address and per IP (3/hour is reasonable), because it sends mail on
+# demand, in a bucket of its own: it mails nothing to a confirmed address, so sharing one with
+# /password-reset/request would let a stranger use up the owner's resets unnoticed.
 # See the rate-limiting feature.
 @router.post("/verify-email/send", response_model=StatusResponse)
 async def send_verify_email(req: VerifyEmailSendRequest, background: BackgroundTasks):
     # Canonicalize email before lookup
     email = normalize_email(req.email)
-    background.add_task(
-        mail_token_if_registered, email, "verify-email", VERIFY_EMAIL_DURATION
-    )
+    background.add_task(mail_password_link, email, finish_sign_up=True)
 
     # Same 200 whether or not the address has an account
     return StatusResponse(success=True)
@@ -695,8 +761,9 @@ async def confirm_verify_email(req: VerifyEmailConfirmRequest, db: AsyncSession 
         await db.commit()
         raise HTTPException(status_code=400, detail="Invalid or expired token")
 
-    # No credential strip here: this link was issued by the very sign-up that set the
-    # password, so it confirms that password rather than adopting a stranger's
+    # No credential strip here: this link was mailed by the very sign-up that set the
+    # password, so it confirms that password rather than adopting a stranger's. A link that
+    # anyone may request for any address must strip a row that was never confirmed.
     await db.commit()
 
     return StatusResponse(success=True)
@@ -707,9 +774,7 @@ async def confirm_verify_email(req: VerifyEmailConfirmRequest, db: AsyncSession 
 async def request_password_reset(req: PasswordResetRequest, background: BackgroundTasks):
     # Canonicalize email before lookup
     email = normalize_email(req.email)
-    background.add_task(
-        mail_token_if_registered, email, "password-reset", PASSWORD_RESET_DURATION
-    )
+    background.add_task(mail_password_link, email)
 
     # Same 200 whether or not the address has an account
     return StatusResponse(success=True)
@@ -789,7 +854,8 @@ async def confirm_password_reset(
             User.email == verification.email,
             User.email_verified.is_(False),
         )
-        .values(email_verified=True)
+        # Whoever planted the row may have written its name and image
+        .values(email_verified=True, name=None, image=None)
     )
 
     if claimed.rowcount == 1:
@@ -831,17 +897,9 @@ async def confirm_password_reset(
     # Credential first, sessions last: the order every transaction that revokes sessions keeps
     await db.flush()
 
-    # A reset is the remedy for a compromised account: revoke every session so the
-    # attacker's does not survive it, and mint none — require a fresh sign-in. Links still
-    # unspent go too, and so does anything a feature adds that lets someone back in without
-    # the new password (trusted devices, refresh tokens, pending 2FA challenges).
-    await db.execute(delete(Session).where(Session.user_id == verification.user_id))
-    await db.execute(
-        delete(VerificationToken).where(
-            VerificationToken.user_id == verification.user_id,
-            VerificationToken.consumed_at.is_(None),
-        )
-    )
+    # A reset is the remedy for a compromised account, so no session and no link of the
+    # attacker's may survive it. Mint none either — require a fresh sign-in.
+    await revoke_access(db, verification.user_id)
 
     await db.commit()
     background.add_task(send_password_changed_notice, verification.email)

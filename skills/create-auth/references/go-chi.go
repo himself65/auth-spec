@@ -371,6 +371,47 @@ func (h *AuthHandler) sendVerifyEmailLink(ctx context.Context, email, rawToken s
 			h.tokenLink("/verify-email", rawToken)+"\nIf it was not you, do not open the link.")
 }
 
+// sendFinishSignUpLink mails the owner of an unconfirmed address a link to choose a password,
+// and reports false if no unconfirmed account holds the address. It is a password-reset link,
+// never a second confirmation link: a stranger may have signed up with this address first, and
+// a confirmation would activate the stranger's password, while the reset replaces it. For the
+// same reason the first confirmation link stops working here.
+func (h *AuthHandler) sendFinishSignUpLink(ctx context.Context, email string) (bool, error) {
+	tx, err := h.db.BeginTx(ctx, readCommitted)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	// The lock and the check are one statement: if a confirmation holds the row, this waits
+	// for it and then finds no unconfirmed row.
+	var userID string
+	err = tx.QueryRowContext(ctx,
+		"SELECT id FROM users WHERE email = $1 AND email_verified = false FOR NO KEY UPDATE", email,
+	).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM verification_tokens WHERE user_id = $1 AND purpose = $2", userID, purposeVerifyEmail,
+	); err != nil {
+		return false, err
+	}
+	raw, err := issueVerificationToken(ctx, tx, userID, purposePasswordReset, email, passwordResetTokenDuration)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, h.sendMail(ctx, email, "Finish signing up",
+		"Someone signed up with this address. If that was you, choose a password to finish signing up:\n"+
+			h.tokenLink("/reset-password", raw)+"\nIf it was not you, ignore this mail.")
+}
+
 // inBackground runs work that only happens for some addresses. Doing it before the
 // response would reveal which ones: by latency while the mail provider is slow, by
 // status code while it is down. So the response never waits for it and never learns how
@@ -419,13 +460,13 @@ const (
 
 // createSession inserts the row and returns the raw token, of which the row holds only the
 // hash. Only completeSignIn may call it.
-func (h *AuthHandler) createSession(r *http.Request, tx *sql.Tx, userID string) (string, error) {
+func (h *AuthHandler) createSession(r *http.Request, tx *sql.Tx, userID string, authenticatedAt time.Time) (string, error) {
 	token := generateToken()
 	now := time.Now()
 	// PostgreSQL rejects text that is not valid UTF-8, and the client chooses the User-Agent
 	_, err := tx.ExecContext(r.Context(),
-		"INSERT INTO sessions (id, user_id, token_hash, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
-		uuid.New().String(), userID, hashToken(token), now.Add(sessionDuration), h.clientIP(r), strings.ToValidUTF8(r.UserAgent(), ""), now,
+		"INSERT INTO sessions (id, user_id, token_hash, expires_at, ip_address, user_agent, authenticated_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+		uuid.New().String(), userID, hashToken(token), now.Add(sessionDuration), h.clientIP(r), strings.ToValidUTF8(r.UserAgent(), ""), authenticatedAt, now,
 	)
 	return token, err
 }
@@ -439,13 +480,17 @@ var errSignInRefused = errors.New("sign-in refused")
 // completeSignIn is the only way a session comes to exist: every sign-in method proves
 // who the user is, then calls this. A check written into one handler instead is skipped
 // by the next method somebody adds. verifiedHash is the stored hash the password was just
-// checked against; other methods pass "".
+// checked against; other methods pass "". authenticatedAt is the current time, except for a
+// handoff or device code: that proves nothing new, so it passes the value of the session that
+// issued or approved the code, or an old stolen session would make itself a fresh one.
+// A handoff code also keeps the expiry of the session that issued it: add a parameter for
+// that with the feature.
 //
 // It runs in the caller's transaction. Whatever else opens the account, such as a trusted
 // device or a handoff code, is inserted by the caller after this returns and before the
 // commit; a sign-in by a mailed link or code consumes it in the same transaction, before
 // this. The token goes to the client only after the commit.
-func (h *AuthHandler) completeSignIn(r *http.Request, tx *sql.Tx, userID, method, verifiedHash string) (User, string, error) {
+func (h *AuthHandler) completeSignIn(r *http.Request, tx *sql.Tx, userID, method, verifiedHash string, authenticatedAt time.Time) (User, string, error) {
 	// FOR SHARE: a ban or deletion that commits first is seen here, and one that comes
 	// later waits for this transaction and then finds the new session to delete.
 	var user User
@@ -462,6 +507,11 @@ func (h *AuthHandler) completeSignIn(r *http.Request, tx *sql.Tx, userID, method
 	// This core build has no ban flag. If you add one, refuse a banned user here, and in
 	// GetSession too: it must answer 401 for a session the ban failed to delete.
 
+	// Every method looks at the row that proved the sign-in again here, under the lock, and
+	// refuses if it is gone or belongs to someone else. This build has only passwords: a
+	// provider sign-in re-reads its accounts row FOR SHARE, a passkey does its conditional
+	// counter update, and each needs an argument that names the row, as verifiedHash does here.
+	// A link or code consumed in this transaction needs nothing more.
 	if method == methodPassword {
 		// The hash was read before a slow verification, and a password reset may have
 		// committed since; its DELETE FROM sessions cannot remove a session that does not
@@ -484,7 +534,7 @@ func (h *AuthHandler) completeSignIn(r *http.Request, tx *sql.Tx, userID, method
 	// Nor does it have 2FA; if the user has it on and method does not already satisfy it,
 	// return a challenge here and insert no session.
 
-	token, err := h.createSession(r, tx, user.ID)
+	token, err := h.createSession(r, tx, user.ID, authenticatedAt)
 	if err != nil {
 		return User{}, "", err
 	}
@@ -525,10 +575,12 @@ func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 		})
 	case isDuplicateEmail(err):
 		// Tell the mailbox, not the caller, or an owner who forgot about the account
-		// waits for a link that never comes. Point to the reset, never to a new
-		// confirmation link: on a row nobody confirmed, a stranger may have chosen the
-		// password, and only the reset replaces it.
+		// waits for a link that never comes. If nobody has confirmed the account yet, the
+		// mail is the link to finish signing up instead.
 		inBackground("sign-up duplicate notice", func(ctx context.Context) error {
+			if unconfirmed, err := h.sendFinishSignUpLink(ctx, req.Email); unconfirmed || err != nil {
+				return err
+			}
 			return h.sendMail(ctx, req.Email, "You already have an account",
 				"Someone tried to sign up with this address, but it already has an account. "+
 					"If it was you, sign in, or reset your password if that does not work. "+
@@ -616,8 +668,8 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 	passwordMatches := bcrypt.CompareHashAndPassword(hash, []byte(req.Password)) == nil && len(req.Password) <= 72
 
 	// An unconfirmed address gets the same 401 as a wrong password: "confirm your email
-	// first" would answer the question sign-up refuses to. The sign-in page shows its
-	// "resend confirmation" link to everyone instead.
+	// first" would answer the question sign-up refuses to. The sign-in page shows everyone a
+	// "did not get the link?" action instead, which calls SendVerifyEmail.
 	if !storedHash.Valid || !passwordMatches || !emailVerified {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -629,7 +681,7 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	user, token, err := h.completeSignIn(r, tx, userID, methodPassword, storedHash.String)
+	user, token, err := h.completeSignIn(r, tx, userID, methodPassword, storedHash.String, time.Now())
 	if errors.Is(err, errSignInRefused) {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -689,9 +741,12 @@ func (h *AuthHandler) SignOut(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"success":true}`))
 }
 
-// SendVerifyEmail re-sends the confirmation link. Sign-up issues the first one
-// inline; this route exists for resends. Rate limit it per address and per IP
-// (3 per hour is reasonable) — it sends mail on demand.
+// SendVerifyEmail is for people whose confirmation link is lost or expired. Sign-up
+// issues the only one; this route mails a link to choose a password instead (see
+// sendFinishSignUpLink). Rate limit it per address and per IP (3 per hour is
+// reasonable) — it sends mail on demand — in a bucket of its own: it mails nothing to a
+// confirmed address, so sharing one with RequestPasswordReset would let a stranger use up
+// the owner's resets unnoticed.
 func (h *AuthHandler) SendVerifyEmail(w http.ResponseWriter, r *http.Request) {
 	var req VerifyEmailSendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -704,22 +759,9 @@ func (h *AuthHandler) SendVerifyEmail(w http.ResponseWriter, r *http.Request) {
 
 	// Always the same 200, sent without waiting for the lookup: a response that varied
 	// with it, in content, status or time, would tell which addresses have an account.
-	inBackground("verify-email link", func(ctx context.Context) error {
-		var userID string
-		err := h.db.QueryRowContext(ctx,
-			"SELECT id FROM users WHERE email = $1 AND email_verified = false", req.Email,
-		).Scan(&userID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		raw, err := h.reissueVerificationToken(ctx, userID, purposeVerifyEmail, req.Email, verifyEmailTokenDuration)
-		if err != nil {
-			return err
-		}
-		return h.sendVerifyEmailLink(ctx, req.Email, raw)
+	inBackground("finish-sign-up link", func(ctx context.Context) error {
+		_, err := h.sendFinishSignUpLink(ctx, req.Email)
+		return err
 	})
 
 	w.Header().Set("Content-Type", "application/json")
@@ -777,9 +819,9 @@ func (h *AuthHandler) ConfirmVerifyEmail(w http.ResponseWriter, r *http.Request)
 	// about an address this row no longer holds, so discard it. The commit still
 	// happens, because a spent link is never revived.
 	//
-	// No credential strip here, unlike a magic link: this link was issued by the
-	// very sign-up that set the password, so it confirms that password rather
-	// than adopting a stranger's.
+	// No credential strip here, unlike a magic link: this link was mailed by the
+	// very sign-up that set the password, and by nothing else, so it confirms that
+	// password rather than adopting a stranger's.
 	res, err := tx.ExecContext(r.Context(),
 		"UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2",
 		userID, email,
@@ -943,7 +985,8 @@ func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash
 	// would inherit a proof never made about it.
 	var claimedID string
 	err = tx.QueryRowContext(ctx,
-		"UPDATE users SET email_verified = true, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false RETURNING id",
+		// Whoever planted the row may have written its name and image
+		"UPDATE users SET email_verified = true, name = NULL, image = NULL, updated_at = now() WHERE id = $1 AND email = $2 AND email_verified = false RETURNING id",
 		userID, email,
 	).Scan(&claimedID)
 	switch {
@@ -994,20 +1037,27 @@ func (h *AuthHandler) resetPassword(ctx context.Context, tokenHash, passwordHash
 		return "", err
 	}
 
-	// A reset is the remedy for a compromised account, so every session dies with
-	// it — the attacker's included. No new one is minted: require a fresh sign-in.
-	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = $1", userID); err != nil {
-		return "", err
-	}
-
-	// So does everything else that leads back in without the new password. Here that is
-	// the user's other outstanding links; features add their own rows (trusted devices,
-	// pending 2FA challenges, OAuth codes and refresh tokens).
-	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL", userID,
-	); err != nil {
+	// A reset is the remedy for a compromised account, so whatever leads back in without
+	// the new password dies with it. No session is minted: require a fresh sign-in.
+	if err := revokeAccess(ctx, tx, userID); err != nil {
 		return "", err
 	}
 
 	return email, tx.Commit()
+}
+
+// revokeAccess ends everything that opens the account without its new password. Call it with
+// the user row locked, after the credential is written. A password change (which keeps the
+// calling session), a ban and any other credential strip must call it too, never a list of
+// their own: the row one of them forgot is the way back in. Each feature you install adds its
+// rows here, between the two deletes; "What a new password ends" in SKILL.md has the list and
+// its order. Sessions go last.
+func revokeAccess(ctx context.Context, tx *sql.Tx, userID string) error {
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM verification_tokens WHERE user_id = $1 AND consumed_at IS NULL", userID,
+	); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = $1", userID)
+	return err
 }

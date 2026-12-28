@@ -16,15 +16,16 @@ await db.pendingApproval.update({
   data: { status: 'approved', userId: session.user.id },
 });
 
-// GOOD — both writes run under the user's lock, after the session is read again there.
-// A password reset takes the same lock, so neither can land just behind it.
+// GOOD — both writes run under the user's lock, after the account and the session are read
+// again there. A password reset takes the same lock, so neither can land just behind it.
 const asOwner = (write) => db.$transaction(async (tx) => {
-  await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${session.user.id} FOR SHARE`;
-  const live = await tx.session.findFirst({
-    where: { id: session.id, userId: session.user.id, expiresAt: { gt: new Date() } },
-  });
+  const [user] = await tx.$queryRaw`SELECT * FROM users WHERE id = ${session.user.id} FOR SHARE`;
+  if (!user || !isActive(user)) return null;  // deleted, banned or disabled
+  const [live] = await tx.$queryRaw`
+    SELECT id FROM session
+    WHERE id = ${session.id} AND user_id = ${session.user.id} AND expires_at > now() FOR SHARE`;
   return live ? write(tx) : null;  // null: the session ended meanwhile, answer 401
-});
+}, { isolationLevel: 'ReadCommitted' });
 
 // Claim on first view: one conditional write, affected rows picks the winner
 const claimed = await asOwner((tx) => tx.pendingApproval.updateMany({
@@ -35,9 +36,14 @@ if (!claimed) return unauthorized();
 
 // …then at decide time. One handler for approve AND deny; the first decision is final.
 if (decision !== 'approved' && decision !== 'denied') return badRequest('invalid decision');
+if (decision === 'approved') {  // denying needs neither
+  if (!hasProvenIdentifier(session.user)) return forbidden('identifier_not_verified');
+  if (!isRecent(session.authenticatedAt)) return forbidden('reauthentication_required');  // 15 minutes
+}
 const decided = await asOwner((tx) => tx.pendingApproval.updateMany({
   where: { code, status: 'pending', userId: session.user.id, expiresAt: { gt: new Date() } },
-  data: { status: decision },
+  // The session is what redeeming looks at again. A denied row opens nothing and stores none
+  data: { status: decision, approvedBySessionId: decision === 'approved' ? session.id : null },
 }));
 if (!decided) return unauthorized();
 if (decided.count !== 1) return badRequest('not claimed by you, already decided, or expired');
@@ -49,9 +55,16 @@ A NULL owner can never match `userId = <me>`, so the predicate denies unclaimed 
 
 An approved row that nobody has redeemed yet opens the account as surely as a session does. An intruder can approve a code of their own, wait for the owner to reset the password, and redeem it then.
 
-- A password reset, password change or ban deletes the user's approved and claimed rows in its transaction, next to the sessions
-- The claim and the decision each lock the user row and re-read the session in the transaction that writes, as above, or one can land just behind that reset
-- Redeeming is a sign-in: lock the user row, consume the row with one conditional write, and mint through `completeSignIn`, in one transaction
+- `revokeAccess` deletes the user's claimed and approved rows, and so does every request that signs out the user's other browsers (**What a new password ends** in `SKILL.md`, Implementation Rules)
+- Approving needs a proven identifier and a recent sign-in (**Enrolling an authenticator needs a proven identifier and a recent sign-in**, same place). Otherwise a stolen session approves a code of its own shortly before it expires, gets a new session with a full lifetime, and repeats that forever
+- The claim and the decision each lock the user row, check that the account is active and re-read the session in the transaction that writes, as above, or one can land just behind a password reset
+- Approving stores the approving session's id in a plain column, `approvedBySessionId`, not a foreign key with `ON DELETE CASCADE`: deleting that one session would then lock the session before the code, the reverse of a password reset, and the two deadlock
+- Redeeming is a sign-in. Read the row to learn the user and the approving session, then in one transaction:
+  1. Lock the user row and check that the account is active
+  2. Read the approving session again, `FOR SHARE` and in a statement of its own. Gone or expired: refuse, and the user starts over. Without this look, a thief whose one stolen session was revoked comes back with the code it had approved
+  3. Consume the row with one conditional write that requires `status = 'approved'` and an unexpired row. No row changed: refuse
+  4. Call `completeSignIn` with the `authenticatedAt` of the session read in step 2. Approving proved nothing new, and with `now` an old session would make itself a fresh one. A user with 2FA gets the challenge, as in any sign-in
+- A handoff code stores the id of the session that issued it in the same way, and is redeemed in the same four steps (it has no `status` to require). Issuing one asks for no recent sign-in, so its new session also keeps the `expiresAt` of the issuing one: with a full lifetime of its own, a stolen session could renew itself for ever
 
 ## Ownership does not stop phishing: show who is asking
 

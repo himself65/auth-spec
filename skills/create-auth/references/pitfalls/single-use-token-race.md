@@ -43,7 +43,7 @@ RETURNING code_hash;
 No row means exhausted or expired, and the submitted code is never looked at. On a match, consume with the conditional delete.
 
 - **An "is this code right?" step is a guess.** A check-only endpoint makes the same reservation (parallel guesses got past the limit on better-auth's, GHSA-2f9c-7xj7-gh55); a correct check leaves the row usable for the final call but still costs an attempt.
-- **If the verifier itself errors**, answer 500 and give the attempt back with an atomic decrement. A wrong code never gets it back.
+- **If the verifier itself errors**, answer 500 and give the attempt back with an atomic decrement on the row's `id`, not on its target: a code sent meanwhile would gain a guess. A wrong code never gets it back.
 - **Counters are `NOT NULL DEFAULT 0` in the database**, not only in the ORM: `NULL + 1` is `NULL`, so depending on the guard the cap never fires or always does.
 - **One live code per target, enforced by the database.** Put a unique constraint on the target (or `(purpose, target)`) and issue with one upsert that replaces the id, hash and expiry and resets `attempts`. Delete-then-insert leaves two live codes, each with its own budget, when two sends overlap. The upsert's reset is safe only behind a per-target send limit, or resending buys guesses.
 - **Consume the code you compared**: `DELETE … WHERE id = $1 AND code_hash = $2`, so a slow check of the old code cannot remove one sent meanwhile. Never consume a row and write it back to record a wrong guess; that is how a used code comes back to life.

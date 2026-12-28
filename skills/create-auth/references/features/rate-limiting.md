@@ -36,7 +36,7 @@ Use a fixed-window counter. It's the simplest approach and sufficient for auth e
 | `sign-up`                    | 1 hour | 10  | IP |
 | `sign-out`                   | 1 min  | 10  | SHA-256 of the session token |
 | `reauthenticate`             | 15 min | 10  | user id |
-| `verify-email/send`, `password-reset/request` | 1 hour | 3 | email |
+| `verify-email/send`, `password-reset/request` (one bucket each) | 1 hour | 3 | email |
 | `magic-link/send`            | 15 min | 3   | email |
 | `email-otp/send`             | 10 min | 3   | email |
 | `phone/send` + `phone/attach` (one shared bucket) | 10 min | 3 | phone |
