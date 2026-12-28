@@ -55,17 +55,21 @@ A request can also die at any step.
 - `safe`: if every request follows one rule, then after a reset, ban or other revocation nothing is open that it had to end, and nothing of those kinds that was made on the strength of such a row.
 - `used_once`: a one-time row that is found and spent in one statement is never spent twice. This needs no rule.
 
-The rule is `Request.ok`. Whoever stores something that opens the account holds the lock on the user row and has looked again, under that lock, at everything it rests on. Whoever ends access takes the lock alone and deletes every kind it has to, in one transaction. The end of the file has ten requests that leave a part of it out, each with an order in which that goes wrong.
+The rule is `Request.ok`. Whoever stores something that opens the account holds the lock on the user row and has looked again, under that lock, at everything it rests on. Whoever ends access takes the lock alone and deletes every kind it has to, in one transaction.
+
+The lock on another row can stand in for the lock on the user row. A refresh token is stored under the lock on the row of its grant. That is as good if the request finds the grant still there under that lock and looks again at everything else the token rests on, and if every revocation that ends the tokens also ends the grants, all of them, and deletes the grants in an earlier statement than the tokens. A revocation then waits for whoever holds a grant, and sees the token that one stored. Whoever comes later finds no grant.
+
+The end of the file has sixteen requests that leave a part of the rule out, each with an order in which that goes wrong.
 
 `flows.json` says what `create-auth` tells the requests in it to do. `prove.mjs` turns it into Lean, which checks that every request follows the rule. It also checks, on thousands of random requests, that the copy of the rule in `find-auth-races` agrees with Lean.
 
 What the proof does not say:
 
 - **The same limits as the model** on the design versus the code, PostgreSQL at READ COMMITTED, one connection per transaction, and usefulness.
-- **How PostgreSQL works is assumed.** A statement is one step here, and only the user row and spent rows are locked. The model has the finer picture, down to single row locks. A step after the lock must be a statement of its own: rows joined into the locking `SELECT` are older than the lock.
+- **How PostgreSQL works is assumed.** A statement is one step here. Only a `delete` can begin earlier: it waits for whoever holds a row it saw, and misses rows that were stored meanwhile. Locks are on the user row and on rows that a request locks, spends or deletes; that a new row also locks the rows it refers to is left out. The model has the finer picture. A step after the lock must be a statement of its own: rows joined into the locking `SELECT` are older than the lock.
 - **Only what a revocation ends.** `flows.json` says which kinds those are. If a reset leaves a kind alone, a row made from a row of that kind is not followed back to the old password.
 - **Not every request.** `flows.json` lacks sign-up and its verification link, emailed and SMS codes, phone numbers, handoff and device codes, API keys, and organizations.
-- **Not refresh tokens.** Exchanging a code and refreshing lock the row of the grant instead of the user row. Those orders are tried, not proven.
+- **Not the end of a single grant.** Disconnecting an app, and a code or refresh token that is used twice, end one grant and its tokens. `flows.json` does not have these, nor access tokens as a kind of their own.
 - **Not deadlocks, 2FA being skipped, planted credentials, or links to an old address.** Those are the model's.
 - **The rule is enough, not necessary.** A request can break it and still be safe.
 

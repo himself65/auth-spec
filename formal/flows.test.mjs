@@ -124,3 +124,52 @@ test("proves nothing about a reset that changes the password before its transact
 test("asks for what a request keeps to be in what it ends", () => {
   assert.throws(() => checkMap({ requests: { reset: { ...RESET, ends: ["password"], leaves: { session: "-" }, keeps: ["session"] } } }), /list it in "ends"/);
 });
+
+// Tokens of an OAuth grant are stored under the lock on the row of the grant, not on the user row.
+const tokens = (changes = {}) => ({
+  approve: { steps: ["read session", "begin", "lock user for no key update", "check user", "check session", "insert grant", "commit"] },
+  exchange: { steps: ["read grant", "begin", "check grant for update", "insert token", "commit"] },
+  refresh: { steps: ["read token", "read grant", "begin", "check grant for update", "use token", "insert token", "commit"] },
+  reset: { ends: ["session", "grant", "token"], steps: ["begin", "lock user for no key update", "delete grant", "delete token", "delete session", "commit"] },
+  ...changes,
+});
+const outlives = (requests, kind) => checkMap({ requests }).problems.filter((p) => p.kind === kind).map((p) => p.rule);
+
+test("the lock on a grant can stand in for the lock on the user row", () => {
+  assert.deepEqual(found(tokens()), []);
+  assert.deepEqual(proven(tokens()), { kinds: ["session", "grant", "token"], why: {} });
+});
+
+test("the lock on a grant also holds against a ban, without a look at the account", () => {
+  const ban = { ends: ["session", "grant", "token"], steps: ["begin", "lock user for no key update", "disable user", "delete grant", "delete token", "delete session", "commit"] };
+  assert.deepEqual(found(tokens({ ban })), []);
+  assert.deepEqual(proven(tokens({ ban })).why, {});
+});
+
+test("finds a token that outlives a revocation which deletes the tokens before the grants", () => {
+  const reset = { ends: ["session", "grant", "token"], steps: ["begin", "lock user for no key update", "delete token", "delete grant", "delete session", "commit"] };
+  assert.ok(outlives(tokens({ reset }), "token").includes("opened-late"));
+  assert.match(proven(tokens({ reset })).why.token, /^exchange: "insert token" without holding the lock on the user row, and not every request that ends token ends every grant first/);
+});
+
+test("finds a token stored without the lock on its grant, or after it", () => {
+  for (const steps of [["read grant", "begin", "check grant", "insert token", "commit"], ["read grant", "begin", "check grant for update", "commit", "insert token"]]) {
+    assert.ok(outlives(tokens({ exchange: { steps } }), "token").includes("opened-late"));
+    assert.match(proven(tokens({ exchange: { steps } })).why.token, /^exchange: "insert token" without holding the lock/);
+  }
+});
+
+test("finds a token that a ban forgets to cut off from its grant", () => {
+  const ban = { ends: ["session", "token"], leaves: { grant: "-" }, steps: ["begin", "lock user for no key update", "disable user", "delete token", "delete session", "commit"] };
+  assert.ok(outlives(tokens({ ban }), "token").includes("alive-after-disable"));
+  assert.match(proven(tokens({ ban })).why.token, /not every request that ends token ends every grant first/);
+});
+
+test("proves nothing about a token when its grant is locked too weakly, stays with the caller, or is all that is looked at", () => {
+  const why = (changes) => proven(tokens(changes)).why.token;
+  assert.match(why({ exchange: { steps: ["read grant", "begin", "check grant for key share", "insert token", "commit"] } }), /without holding the lock/);
+  assert.match(why({ reset: { ends: ["session", "grant", "token"], keeps: ["grant"],
+    steps: ["read grant", "begin", "lock user for no key update", "delete other grant", "delete token", "delete session", "commit"] } }), /without holding the lock/);
+  assert.match(why({ refresh: { steps: ["read token", "read grant", "begin", "check grant for update", "insert token", "commit"] } }),
+    /^refresh: "insert token" without looking at the token again under the lock/);
+});
