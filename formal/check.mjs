@@ -1,6 +1,6 @@
 // Check AuthRaces.tla: the design must hold, and every known mistake must be caught.
 //   node formal/check.mjs        two requests at a time
-//   node formal/check.mjs 3      also three at a time; a minute or two in all
+//   node formal/check.mjs 3      also three at a time; three or four minutes in all
 // Needs Java 11 or later; tlc.mjs says where TLC comes from.
 import { findJar, inParallel, INVARIANTS, tlc } from "./tlc.mjs";
 
@@ -14,6 +14,8 @@ const FAULTS = [
   "verify-without-transaction", "verify-consumes-first",
   "reset-without-user-lock", "reset-deletes-no-links", "reset-spares-magic-links",
   "claim-without-strip", "link-purpose-ignored", "ban-deletes-first",
+  "trust-after-commit", "reset-spares-devices", "change-link-without-session-check",
+  "change-password-without-recheck",
 ];
 const runs = [
   { name: "the design, 2 requests", faults: [] },
@@ -23,7 +25,12 @@ const runs = [
   { name: "reset-revokes-first, no user lock", faults: ["reset-revokes-first", "reset-without-user-lock"],
     kinds: ["sign-in", "reset"], invariants: noDeadlock, broken: true },
 ];
-if (process.argv[2] === "3") runs.push({ name: "the design, 3 requests", faults: [], n: 3, workers: "auto" });
+if (process.argv[2] === "3") {
+  runs.push({ name: "the design, 3 requests", faults: [], n: 3, workers: "auto" });
+  // Needs a link asked for before the address changed, the change, and somebody who then uses the link.
+  runs.push({ name: "redeem-ignores-address, 3 requests", faults: ["redeem-ignores-address"], n: 3,
+    kinds: ["send-reset", "change-email", "reset"], broken: true });
+}
 
 const jar = await findJar();
 let failed = 0;

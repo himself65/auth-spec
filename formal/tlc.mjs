@@ -11,7 +11,7 @@ const JAR_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla
 const JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
 export const KINDS = ["sign-in", "2fa-challenge", "magic-link", "verify-email", "reset", "ban",
-  "sign-out", "send-verify", "send-reset", "send-magic"];
+  "sign-out", "send-verify", "send-reset", "send-magic", "send-change", "change-email", "change-password"];
 export const INVARIANTS = fs.readFileSync(path.join(here, "AuthRaces.tla"), "utf8")
   .split("What must hold in every reachable state.")[1]
   .match(/^[A-Z]\w+(?= ==)/gm).filter((name) => name !== "Sessions" && name !== "Links");

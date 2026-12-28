@@ -361,37 +361,41 @@ async function createSession(
 // deleted them all, and survive it. FOR SHARE makes the two take turns: either the reset waits
 // and then deletes this session, or this waits and then sees the new hash and refuses.
 //
+// Runs in the caller's transaction. Whatever else opens the account, such as a trusted device or
+// a handoff code, is inserted by the caller after this returns and before the commit; a sign-in
+// by a mailed link or code consumes it in the same transaction, before this. The token goes to
+// the client only after the commit.
+//
 // Returns null when the sign-in must be refused; the caller answers with its generic 401.
 async function completeSignIn(
+  tx: Prisma.TransactionClient,
   userId: string,
   method: SignInMethod,
   client: ClientInfo,
 ): Promise<SignedIn | null> {
-  return prisma.$transaction(async (tx) => {
-    // Lock the user row before the credential row, the same order the reset takes them in
-    const [user] = await tx.$queryRaw<
-      { id: string; email: string; name: string | null; emailVerified: boolean }[]
-    >`SELECT "id", "email", "name", "emailVerified" FROM "User" WHERE "id" = ${userId} FOR SHARE`;
+  // Lock the user row before the credential row, the same order the reset takes them in
+  const [user] = await tx.$queryRaw<
+    { id: string; email: string; name: string | null; emailVerified: boolean }[]
+  >`SELECT "id", "email", "name", "emailVerified" FROM "User" WHERE "id" = ${userId} FOR SHARE`;
 
-    // A build that can ban, disable or soft-delete users refuses them here. GET /session must
-    // refuse them too, or a session that the ban failed to delete keeps working.
-    if (!user) return null;
+  // A build that can ban, disable or soft-delete users refuses them here. GET /session must
+  // refuse them too, or a session that the ban failed to delete keeps working.
+  if (!user) return null;
 
-    if (method.kind === "password") {
-      if (!user.emailVerified) return null;
+  if (method.kind === "password") {
+    if (!user.emailVerified) return null;
 
-      const [credential] = await tx.$queryRaw<{ passwordHash: string | null }[]>`
-        SELECT "passwordHash" FROM "Account"
-        WHERE "providerId" = 'credential' AND "accountId" = ${userId} FOR SHARE`;
-      if (credential?.passwordHash !== method.verifiedHash) return null;
-    }
+    const [credential] = await tx.$queryRaw<{ passwordHash: string | null }[]>`
+      SELECT "passwordHash" FROM "Account"
+      WHERE "providerId" = 'credential' AND "accountId" = ${userId} FOR SHARE`;
+    if (credential?.passwordHash !== method.verifiedHash) return null;
+  }
 
-    // A build with two-factor auth returns a challenge here, for every method that does not
-    // already satisfy it, and inserts nothing
+  // A build with two-factor auth returns a challenge here, for every method that does not
+  // already satisfy it, and inserts nothing
 
-    const token = await createSession(tx, user.id, client);
-    return { user: { id: user.id, email: user.email, name: user.name }, token };
-  });
+  const token = await createSession(tx, user.id, client);
+  return { user: { id: user.id, email: user.email, name: user.name }, token };
 }
 
 // Both outcomes of sign-up answer with exactly this. There is no user and no token in it: a
@@ -484,10 +488,9 @@ router.post("/sign-in", handle(async (req, res) => {
     return res.status(401).json({ error: "Invalid credentials" });
   }
 
-  const signedIn = await completeSignIn(
-    user.id,
-    { kind: "password", verifiedHash: passwordHash },
-    clientInfo(req),
+  const method = { kind: "password", verifiedHash: passwordHash } as const;
+  const signedIn = await prisma.$transaction((tx) =>
+    completeSignIn(tx, user.id, method, clientInfo(req)),
   );
   if (!signedIn) {
     return res.status(401).json({ error: "Invalid credentials" });

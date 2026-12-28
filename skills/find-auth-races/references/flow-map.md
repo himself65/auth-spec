@@ -44,7 +44,8 @@ The map is about **one user**. At the start, one row of every kind exists. Names
 | `insert X` | Creates an X for this user. |
 | `replace X` | Overwrites the one X a user has, such as the password hash. |
 | `replace X if unchanged` | The same, with the old value in the `WHERE`, refusing on no match. |
-| `delete X` | Deletes the user's X rows; no rows is fine. Also for a statement that ends one row by id. |
+| `delete X` | Deletes **all** of the user's X rows; no rows is fine. |
+| `delete one X` | Ends only the X this request read, by its id, and goes on whether or not it was still there. |
 | `delete other X` | The same, but keeps the X this request read. |
 | `lock user` | `SELECT … FOR UPDATE` on the user row. Also `for no key update`, `for share`, `for key share`. |
 | `check user` | Refuses when the account is disabled or gone. |
@@ -66,9 +67,10 @@ End a step with ` @ file:line` and it shows up in the output.
 
 ## Easy to get wrong
 
-- **A check without effect.** `UPDATE … SET used_at = now() WHERE id = $1`, or a result whose row count nobody looks at, is `delete X`, not `use X`: it goes on when the row is gone.
+- **A check without effect.** `UPDATE … SET used_at = now() WHERE id = $1`, or a result whose row count nobody looks at, is `delete one X`, not `use X`: it goes on when the row is gone. Nor is it `delete X`: the user's other links still work.
 - **A check on a value read earlier** (`if (link.usedAt) return`) is no step. It belongs to the `read`.
 - **One `SELECT` that joins** user, password and flags is `check user` followed by `read password`.
+- **One statement that locks and reads.** In `SELECT … FROM users u JOIN session s … FOR SHARE OF u`, PostgreSQL looks up the session *before* it waits for the lock, and after the wait returns it even if it has been deleted. Write `read session`, then `lock user`, then `check user`. Only the locked row itself is fresh. A lock and a `DELETE` in one statement (`WITH … AS (SELECT … FOR UPDATE) DELETE …`) go wrong the same way: put the `delete` before the `lock user`. A step after `lock user` has to be a statement of its own.
 - **A lock without a second look.** `lock user` alone does not stop a request that decided before it waited. Write `check X` only if the code reads X again after the lock.
 - **The ORM's transaction.** Prisma's `$transaction([...])` and `$transaction(async (tx) => …)` are `begin … commit`; inside the latter, calls on `prisma` instead of `tx` are outside it. In Django and Rails, look for `atomic` and `transaction do`; without them every call commits alone.
 - **Different ways to the same thing.** Password sign-in on the web and in the app are two requests if they are two pieces of code. The reverse holds too: one endpoint that makes either kind of link is two requests.
@@ -78,5 +80,7 @@ End a step with ` @ file:line` and it shows up in the output.
 ## Output
 
 `survives`: a request ends without ending what it should. `opened-late`: something is open that rests on what a request ended. `alive-after-disable`, `used-twice` and `deadlock` say it themselves. "The server dies halfway" means the order needs a crash or an error between two statements that share no transaction.
+
+`Proven for any number of requests` lists the kinds for which every request that creates one holds the lock on the user row, has looked again under it at all it rests on, and every request that ends one does so in a single transaction that locks that row for itself first. `not proven` gives the first step that does otherwise. It speaks about the map, for PostgreSQL at READ COMMITTED, and is printed only when nothing was found.
 
 `--requests 3` also tries three at a time. Each kind starts with one row, so an order that needs two reset links needs a third request to make the second one. `--json` prints the same for a program. Exit code 1 means something was found, 2 that the map is wrong or the search was cut short.

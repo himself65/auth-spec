@@ -1,0 +1,191 @@
+{
+  "about": "What the create-auth skill says these requests do, as a flow map. formal/README.md lists the ones that are missing. When a rule about locking or revoking changes there, change it here and run formal/prove.mjs. oauth_grant is the row of the authorization code: it stays when the code is spent, and every token names it.",
+  "kinds": {
+    "password": {},
+    "challenge": { "once": true },
+    "reset_link": { "once": true },
+    "magic_link": { "once": true },
+    "email_link": { "once": true }
+  },
+  "requests": {
+    "sign-in": {
+      "steps": [
+        "read password", "begin", "lock user for share", "check user", "check password for share", "insert session",
+        "commit"
+      ]
+    },
+    "sign-in with 2FA": {
+      "steps": [
+        "read password", "begin", "lock user for share", "check user", "check password for share", "insert challenge",
+        "commit"
+      ]
+    },
+    "sign-in on a trusted device": {
+      "steps": [
+        "read password", "read trusted_device", "begin", "lock user for share", "check user",
+        "check password for share", "use trusted_device", "insert trusted_device", "insert session", "commit"
+      ]
+    },
+    "2FA challenge, trust this device": {
+      "steps": [
+        "read challenge", "begin", "lock user for share", "check user", "use challenge", "insert session",
+        "insert trusted_device", "commit"
+      ]
+    },
+    "turn on 2FA": {
+      "ends": ["session", "challenge"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "asks for the factor from now on",
+        "reset_link": "opens no session",
+        "magic_link": "asks for the factor from now on",
+        "email_link": "opens no session",
+        "trusted_device": "none can exist without the factor",
+        "passkey": "is two factors by itself",
+        "oauth_grant": "opens only what the user approved",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "begin", "lock user for no key update", "check session", "delete challenge",
+        "delete other session", "commit"
+      ]
+    },
+    "turn off 2FA": {
+      "ends": ["session", "challenge", "trusted_device"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "does not rest on the factor",
+        "reset_link": "does not rest on the factor",
+        "magic_link": "does not rest on the factor",
+        "email_link": "does not rest on the factor",
+        "passkey": "does not rest on the factor",
+        "oauth_grant": "does not rest on the factor",
+        "refresh_token": "does not rest on the factor"
+      },
+      "steps": [
+        "read session", "begin", "lock user for no key update", "check session", "delete trusted_device",
+        "delete challenge", "delete other session", "commit"
+      ]
+    },
+    "sign out everywhere else": {
+      "ends": ["session", "challenge", "trusted_device"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "not a signed-in browser",
+        "reset_link": "not a signed-in browser",
+        "magic_link": "not a signed-in browser",
+        "email_link": "not a signed-in browser",
+        "passkey": "not a signed-in browser",
+        "oauth_grant": "not a signed-in browser",
+        "refresh_token": "not a signed-in browser"
+      },
+      "steps": [
+        "read session", "begin", "lock user for no key update", "check session", "delete trusted_device",
+        "delete challenge", "delete other session", "commit"
+      ]
+    },
+    "magic link or code": {
+      "steps": [
+        "read magic_link", "begin", "lock user for no key update", "check user", "use magic_link", "insert session",
+        "commit"
+      ]
+    },
+    "forgot password": { "steps": [
+  "begin", "lock user for no key update", "delete reset_link", "insert reset_link", "commit"
+] },
+    "ask for a magic link": { "steps": [
+  "begin", "lock user for no key update", "delete magic_link", "insert magic_link", "commit"
+] },
+    "enrol a passkey": {
+      "steps": ["read session", "begin", "lock user for no key update", "check session", "insert passkey", "commit"]
+    },
+    "ask for another email": {
+      "steps": [
+        "read session", "begin", "lock user for no key update", "check session", "delete email_link",
+        "insert email_link", "commit"
+      ]
+    },
+    "confirm the other email, signed in": {
+      "ends": ["session", "challenge", "reset_link", "magic_link", "email_link"],
+      "keeps": ["session"],
+      "leaves": {
+        "password": "the account is the same",
+        "trusted_device": "same",
+        "passkey": "same",
+        "oauth_grant": "same",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read session", "read email_link", "begin", "lock user for update", "use email_link", "delete other session",
+        "delete challenge", "delete reset_link", "delete magic_link", "delete email_link", "commit"
+      ]
+    },
+    "confirm the other email, signed out": {
+      "ends": ["session", "challenge", "reset_link", "magic_link", "email_link"],
+      "leaves": {
+        "password": "the account is the same",
+        "trusted_device": "same",
+        "passkey": "same",
+        "oauth_grant": "same",
+        "refresh_token": "same"
+      },
+      "steps": [
+        "read email_link", "begin", "lock user for update", "use email_link", "delete session", "delete challenge",
+        "delete reset_link", "delete magic_link", "delete email_link", "commit"
+      ]
+    },
+    "change password": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "trusted_device", "oauth_grant",
+        "refresh_token"
+      ],
+      "keeps": ["session"],
+      "leaves": { "passkey": "only its owner could enrol it; the mail lists them" },
+      "steps": [
+        "read session", "read password", "begin", "lock user for no key update", "check session",
+        "replace password if unchanged", "delete challenge", "delete reset_link", "delete magic_link",
+        "delete email_link", "delete trusted_device", "delete oauth_grant", "delete refresh_token",
+        "delete other session", "commit"
+      ]
+    },
+    "reset password": {
+      "ends": [
+        "password", "session", "challenge", "reset_link", "magic_link", "email_link", "trusted_device", "oauth_grant",
+        "refresh_token"
+      ],
+      "leaves": { "passkey": "only its owner could enrol it; the mail lists them" },
+      "steps": [
+        "read reset_link", "begin", "lock user for no key update", "use reset_link", "replace password",
+        "delete challenge", "delete reset_link", "delete magic_link", "delete email_link", "delete trusted_device",
+        "delete oauth_grant", "delete refresh_token", "delete session", "commit"
+      ]
+    },
+    "ban": {
+      "ends": ["session", "challenge", "oauth_grant", "refresh_token"],
+      "leaves": {
+        "password": "refused while the account is off",
+        "reset_link": "same",
+        "magic_link": "same",
+        "email_link": "same",
+        "trusted_device": "same",
+        "passkey": "same"
+      },
+      "steps": [
+        "begin", "lock user for no key update", "disable user", "delete challenge", "delete oauth_grant",
+        "delete refresh_token", "delete session", "commit"
+      ]
+    },
+    "approve an OAuth client": {
+      "steps": ["read session", "begin", "lock user for share", "check user", "check session", "insert oauth_grant", "commit"]
+    },
+    "exchange an OAuth code": { "steps": [
+  "read oauth_grant", "begin", "check oauth_grant for update", "insert refresh_token", "commit"
+] },
+    "refresh": {
+      "steps": [
+        "read refresh_token", "read oauth_grant", "begin", "check oauth_grant for update", "use refresh_token",
+        "insert refresh_token", "commit"
+      ]
+    }
+  }
+}

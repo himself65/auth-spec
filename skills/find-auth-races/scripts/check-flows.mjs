@@ -18,6 +18,7 @@ const GRAMMAR = [
   [/^(check|disable|delete) user$/, (m) => ({ op: `${m[1]}-user` })],
   [/^(read|use|insert) (\w+)$/, (m) => ({ op: m[1], kind: m[2] })],
   [/^check (\w+)( for (?:no key )?update| for (?:key )?share)?$/, (m) => ({ op: "check", kind: m[1], mode: m[2] && DISPLAY[m[2].trim()] })],
+  [/^delete one (\w+)$/, (m) => ({ op: "delete-one", kind: m[1] })],
   [/^delete (other )?(\w+)$/, (m) => ({ op: "delete", kind: m[2], other: Boolean(m[1]) })],
   [/^replace (\w+)( if unchanged)?$/, (m) => ({ op: "replace", kind: m[1], cas: Boolean(m[2]) })],
 ];
@@ -49,7 +50,7 @@ export function parseMap(map) {
     });
     if (!steps.length) problems.push(`${name}: has no steps`);
     if (open) problems.push(`${name}: a transaction is never committed`);
-    requests[name] = { name, steps, ends: entry.ends ?? [], keeps: entry.keeps ?? [], leaves: Object.keys(entry.leaves ?? {}) };
+    requests[name] = { name, steps, ends: entry.ends ?? [], closes: [], keeps: entry.keeps ?? [], leaves: Object.keys(entry.leaves ?? {}) };
   }
   if (!Object.keys(requests).length) problems.push("the map has no requests");
   for (const name of Object.keys(map.kinds ?? {})) if (!kinds[name]) problems.push(`kinds: no step uses "${name}"`);
@@ -57,6 +58,7 @@ export function parseMap(map) {
     for (const kind of [...request.ends, ...request.keeps, ...request.leaves]) {
       if (!kinds[kind]) problems.push(`${request.name}: no step uses "${kind}"`);
     }
+    for (const kind of request.keeps) if (kinds[kind] && !request.ends.includes(kind)) problems.push(`${request.name}: keeps "${kind}", so list it in "ends" as well`);
     // What a request ends is policy, so somebody has to say it for every kind.
     const revokes = request.ends.length || request.steps.some((s) => ["replace", "disable-user", "delete-user"].includes(s.op));
     const silent = Object.keys(kinds).filter((k) => ![...request.ends, ...request.leaves].includes(k));
@@ -64,6 +66,8 @@ export function parseMap(map) {
   }
   for (const kind of Object.values(kinds)) if (kind.kv && kind.single) problems.push(`${kind.name}: "replace" on a kv kind is not supported`);
   if (problems.length) throw new MapError(problems.join("\n"));
+  const closes = [...new Set(Object.values(requests).flatMap((r) => (r.steps.some((s) => s.op === "disable-user") ? r.ends : [])))];
+  for (const request of Object.values(requests)) request.closes = closes; // what may not exist while the account is off
   return { kinds, requests };
 }
 
@@ -120,7 +124,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
       const kept = p.proofs.filter((id) => program.keeps.includes(row(id)));
       const own = (id) => id.endsWith(`#${i + 1}`);
       const ended = p.before.filter((id) => program.ends.includes(row(id)) && !kept.includes(id) && !own(id));
-      for (const id of Object.keys(s.db)) if (own(id) || kept.includes(id)) s.db[id] = s.db[id].filter((b) => !ended.includes(b));
+      for (const id of Object.keys(s.db)) if (own(id) || kept.includes(id)) s.db[id] = s.db[id].filter((b) => !ended.includes(b) || s.ended.includes(`${b}>${row(id)}`)); // unless another request ended b first
       s.ended = [...new Set([...s.ended, ...ended.flatMap((id) => program.ends.map((kind) => `${id}>${kind}`))])].sort();
       if (program.steps.some((step) => step.op === "disable-user" || step.op === "delete-user")) s.off = [...new Set([...s.off, ...program.ends])].sort();
     }
@@ -197,6 +201,9 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
       case "check":
         if (!proof) throw new MapError(`${programs[i].name}: "${step.text}" comes before any "read ${step.kind}"`);
         if (!step.mode) return yield rows[proof] ? fork(done()) : refuse("no longer there");
+        break;
+      case "delete-one":
+        if (!proof) throw new MapError(`${programs[i].name}: "${step.text}" comes before any "read ${step.kind}"`);
     }
 
     // The rest take row locks: find the rows in a snapshot, then lock them one at a time.
@@ -221,6 +228,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
         case "use": return kv ? [] : [[slot(own), "U"]];
         case "check": return kv ? [] : [[slot(own), step.mode]];
         case "replace": return [[slot(`${step.kind}#0`), "NKU"]];
+        case "delete-one": return kv || !rows[own] ? [] : [[slot(own), "U"]];
         case "delete": return kv ? [] : [...new Set(ofKind(rows, step.kind).filter((id) => !(step.other && p.proofs.includes(id))).map(slot))].map((t) => [t, "U"]);
       }
     }
@@ -253,6 +261,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
         case "insert": return user === "gone" && !kv ? refuse("no such user") : act({ insert: mine });
         case "use": return now[id] ? act({ remove: [id] }) : refuse("already gone");
         case "check": return now[id] ? act() : refuse("no longer there");
+        case "delete-one": return act({ remove: now[id] ? [id] : [] });
         case "replace":
           if (user === "gone") return refuse("no such user");
           if (step.cas && !now[id]) return refuse("it changed meanwhile");
@@ -312,6 +321,86 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
   return { problems: [...found.values()], states: seen.size, cut, neverOk: names.filter((_, i) => !finished.has(i)) };
 }
 
+/**
+ * Trying orders covers a few requests at a time. For requests that follow one locking rule there is a proof for any
+ * number of them (formal/Revocation.lean in the auth-spec repository). This applies that rule to the map and returns
+ * the kinds the proof covers, and for every other kind the first step that breaks the rule.
+ */
+export function provenKinds({ kinds, requests }) {
+  const all = Object.values(requests);
+  const ended = [...new Set(all.flatMap((r) => r.ends))];
+  const tied = (a, b) => all.some((r) => r.ends.includes(a) && r.ends.includes(b));
+  const why = {};
+  const drop = (names, reason) => { for (const k of names) if (ended.includes(k)) why[k] ??= reason; };
+  drop(ended.filter((k) => kinds[k].kv), "kept outside the database, where the row lock does not reach");
+  const covered = () => ended.filter((k) => !why[k]);
+  for (let before = -1; before !== Object.keys(why).length;) {
+    before = Object.keys(why).length;
+    for (const request of all) {
+      const broken = followsRule(request, covered(), tied);
+      if (broken) drop(broken.kinds, `${request.name}: ${broken.reason}`);
+    }
+  }
+  return { kinds: covered(), why };
+}
+
+/**
+ * The rule, step by step. Returns the first step that breaks it for one of the `covered` kinds. It may be stricter than
+ * the proof, never laxer. "delete one" plays no part: whatever it does, it opens nothing and does not end a whole kind.
+ */
+export function followsRule(request, covered, tied) {
+  const ends = request.ends.filter((k) => covered.includes(k));
+  const disables = request.steps.some((s) => s.op === "disable-user");
+  const seen = new Set(); // read so far
+  let lock = null, open = false, sure, deleted, active, disabled, done = false;
+  const reset = () => { lock = null; sure = new Set(); deleted = new Set(); active = disabled = false; };
+  const broken = (kinds, reason) => ({ kinds, reason });
+  reset();
+  if (disables && ends.some((k) => request.keeps.includes(k))) return broken(ends, "disables the account but keeps something open");
+  for (const step of request.steps) {
+    const { op, kind } = step;
+    if (done) return broken(ends, `"${step.text}" comes after the transaction that ends access`);
+    if (op === "delete-user") return broken(covered, "the proof does not know \"delete user\"");
+    if (op === "read" && seen.has(kind)) return broken(covered, `reads ${kind} twice, and "check ${kind}" does not say which of the two it looks at`);
+    // Dying after this step, the request has changed the password without ending the rest.
+    if (op === "replace" && !open && ends.length) return broken(ends, `"${step.text}" commits before the transaction that ends access`);
+    if (op === "begin") open = true;
+    if (op === "lock-user" && open) {
+      if (step.mode === "KS") return broken(covered, "\"for key share\" keeps nobody out");
+      lock = step.mode !== "S" || lock === "alone" ? "alone" : "shared";
+    }
+    if (op === "check-user") active = Boolean(lock);
+    if (op === "disable-user") {
+      if (lock !== "alone") return broken(covered, "disables the account without locking the user row first");
+      active = false;
+      disabled = true;
+    }
+    if (lock && (op === "check" || op === "use" || (op === "read" && !seen.has(kind)) || step.cas)) sure.add(kind);
+    if (op === "read" || op === "use") seen.add(kind);
+    if (lock === "alone" && (op === "replace" || (op === "delete" && (!step.other || request.keeps.includes(kind))))) deleted.add(kind);
+    if ((op === "insert" || op === "replace") && covered.includes(kind)) {
+      const basis = [...seen].filter((b) => tied(b, kind));
+      const lost = basis.find((b) => !covered.includes(b));
+      const unsure = basis.find((b) => !sure.has(b));
+      if (!lock) return broken([kind], `"${step.text}" without holding the lock on the user row`);
+      if (lost) return broken([kind], `"${step.text}" rests on ${lost}, which is not covered`);
+      if (unsure) return broken([kind], `"${step.text}" without looking at the ${unsure} again under the lock`);
+      if (request.closes.includes(kind) && !active) return broken([kind], `"${step.text}" without "check user" under the lock`);
+      if (disables && ends.includes(kind)) return broken([kind], `"${step.text}" in the request that disables the account`);
+    }
+    if (op === "commit") {
+      if (ends.length && lock !== "alone") return broken(ends, "ends access without locking the user row first");
+      const left = ends.filter((k) => !deleted.has(k));
+      if (left.length) return broken(left, `does not delete every ${left[0]} under the lock`);
+      if (disables && ends.length && !disabled) return broken(ends, "disables the account in another transaction");
+      done = ends.length > 0;
+      open = false;
+      reset();
+    }
+  }
+  return ends.length && !done ? broken(ends, "ends access outside a transaction") : null;
+}
+
 export function checkMap(map, { requests = 2 } = {}) {
   const parsed = parseMap(map);
   const names = Object.keys(parsed.requests);
@@ -330,10 +419,10 @@ export function checkMap(map, { requests = 2 } = {}) {
       problems.push(...result.problems.filter((p) => !known(combo, p)));
     }
   }
-  return { problems, states, cut };
+  return { problems, states, cut, proven: provenKinds(parsed) };
 }
 
-function print({ problems, states, cut }) {
+function print({ problems, states, cut, proven }, requests) {
   problems.forEach((p, i) => {
     const where = p.requests.length === 1 ? `${p.requests[0]}, on its own` : p.requests.join(" + ");
     console.log(`\n${i + 1}. ${where}${p.died ? ", when the server dies halfway" : ""}\n   ${p.text[0].toUpperCase()}${p.text.slice(1)}.`);
@@ -343,6 +432,10 @@ function print({ problems, states, cut }) {
   console.log(`\n${problems.length ? `${problems.length} candidate problem(s)` : "Nothing found"} in ${states} states.`);
   if (problems.some((p) => p.requests.length === 1)) console.log("Start with the requests that go wrong on their own: correct them in a copy of the map, run it again, and see what is left.");
   if (problems.length) console.log("These are about the map. Reproduce each one against the running code before you report it.");
+  if (!problems.length) {
+    if (proven.kinds.length) console.log(`Proven for any number of requests at once: no ${proven.kinds.join(", ")} outlives what should end it.`);
+    for (const [kind, reason] of Object.entries(proven.why)) console.log(`Tried with up to ${requests} at once, not proven: ${kind}. ${reason}`);
+  }
   for (const combo of cut) console.log(`Cut short, not fully checked: ${combo.join(" + ")}`);
 }
 
@@ -354,7 +447,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
     if (!file || !(requests >= 1 && requests <= 4)) throw new MapError("usage: check-flows.mjs <map.json> [--requests 2] [--json]");
     const result = checkMap(JSON.parse(fs.readFileSync(file, "utf8")), { requests });
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
-    else print(result);
+    else print(result, requests);
     process.exitCode = result.cut.length ? 2 : result.problems.length ? 1 : 0;
   } catch (error) {
     if (!(error instanceof MapError || error instanceof SyntaxError || error.code === "ENOENT")) throw error;

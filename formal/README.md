@@ -1,4 +1,4 @@
-# Races, checked by a model
+# Races, checked by a model and a proof
 
 `AuthRaces.tla` is a [TLA+](https://lamport.azurewebsites.net/tla/tla.html) model of what the `create-auth` skill says about locking: which rows a request locks, in which order, and in which transaction. The checker, TLC, tries every order in which concurrent requests for one user can interleave, and prints the steps when a rule breaks.
 
@@ -13,15 +13,22 @@ node formal/compare.mjs
 node --test formal/flows.test.mjs
 ```
 
-The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows. `pnpm formal` runs all three.
+The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows.
+
+```bash
+node formal/prove.mjs
+```
+
+This one is about any number of requests. It needs [Lean 4](https://lean-lang.org/install) and is explained [below](#the-proof). `pnpm formal` runs all four.
 
 ## What it covers
 
-**Requests:** password sign-in, completing a 2FA challenge, magic-link sign-in, confirming an email, password reset, ban, sign-out, and sending each of the three links.
+**Requests:** password sign-in, completing a 2FA challenge, magic-link sign-in, confirming an email, password reset, password change, ban, sign-out, sending each of the three links, and asking for and confirming another email address.
 
 **Rules**, each an invariant at the end of the file:
 
-- No session and no link from before a password reset outlives it.
+- No session, link or trusted device from before a new password outlives it, and no password is changed on the strength of one that did.
+- A link works only while the account has the address it was sent for.
 - A banned user has no session, and a completed ban stays.
 - When the owner claims a row that somebody else may have made, nothing planted on it is left.
 - One live link per purpose; a link or challenge works once, only for its own purpose, and is spent only together with what it was for.
@@ -35,12 +42,33 @@ A request can also die at any step.
 - **It checks the design, not the code.** Nothing ties a reference file to the model automatically. When a file's locking changes, compare the two by hand.
 - **PostgreSQL at READ COMMITTED only.** At REPEATABLE READ a reset can miss a session that a sign-in inserted while the reset waited for the lock. MySQL and SQLite lock differently.
 - **One connection per transaction.** If all requests share a single database connection, no lock keeps them apart.
-- **A few requests, one user.** Races that need more at once are not excluded.
-- **Not modelled:** sign-up, passkeys, OAuth, email and SMS codes, changing the email address, deleting the account, expiry, links or sessions kept in KV.
+- **A few requests, one user.** The model does not exclude races that need more at once. The proof does, for the rules it covers.
+- **Not modelled:** sign-up, passkeys, OAuth, email and SMS codes, signing in on a trusted device, deleting the account, expiry, links or sessions kept in KV.
 - **Not everything it uses is needed.** It passes with `FOR UPDATE` in place of `FOR NO KEY UPDATE` too; that choice is about not blocking unrelated inserts.
 - **Nothing about usefulness.** A sign-in that answers "ok" without creating a session breaks no rule.
 - **Nothing about waiting.** A steady stream of sign-ins can delay a ban, and the model does not notice.
 
+## The proof
+
+`Revocation.lean` proves two things about any number of requests, in any order, each free to stop at any step:
+
+- `safe`: if every request follows one rule, then after a reset, ban or other revocation nothing is open that it had to end, and nothing of those kinds that was made on the strength of such a row.
+- `used_once`: a one-time row that is found and spent in one statement is never spent twice. This needs no rule.
+
+The rule is `Request.ok`. Whoever stores something that opens the account holds the lock on the user row and has looked again, under that lock, at everything it rests on. Whoever ends access takes the lock alone and deletes every kind it has to, in one transaction. The end of the file has ten requests that leave a part of it out, each with an order in which that goes wrong.
+
+`flows.json` says what `create-auth` tells the requests in it to do. `prove.mjs` turns it into Lean, which checks that every request follows the rule. It also checks, on thousands of random requests, that the copy of the rule in `find-auth-races` agrees with Lean.
+
+What the proof does not say:
+
+- **The same limits as the model** on the design versus the code, PostgreSQL at READ COMMITTED, one connection per transaction, and usefulness.
+- **How PostgreSQL works is assumed.** A statement is one step here, and only the user row and spent rows are locked. The model has the finer picture, down to single row locks. A step after the lock must be a statement of its own: rows joined into the locking `SELECT` are older than the lock.
+- **Only what a revocation ends.** `flows.json` says which kinds those are. If a reset leaves a kind alone, a row made from a row of that kind is not followed back to the old password.
+- **Not every request.** `flows.json` lacks sign-up and its verification link, emailed and SMS codes, phone numbers, handoff and device codes, API keys, and organizations.
+- **Not refresh tokens.** Exchanging a code and refreshing lock the row of the grant instead of the user row. Those orders are tried, not proven.
+- **Not deadlocks, 2FA being skipped, planted credentials, or links to an old address.** Those are the model's.
+- **The rule is enough, not necessary.** A request can break it and still be safe.
+
 ## Changing it
 
-`Program` lists each request as SQL statements. Change the statements there and run the check. A new mistake worth remembering goes in as a fault: branch on `Has("name")` and add the name to `check.mjs`.
+`Program` lists each request as SQL statements. Change the statements there and run the check. A new mistake worth remembering goes in as a fault: branch on `Has("name")` and add the name to `check.mjs`. Then make the same change in `flows.json` and run `prove.mjs`.

@@ -59,7 +59,7 @@ Add to **Session** table:
 **POST /api/auth/two-factor/disable**
 - Requires a session (an API key gets 403)
 - Body: `{ code }` — a current TOTP code or an unused backup code, so an owner who lost the device can still re-enrol. This is the step-up
-- Throttle per user with the limiter's atomic increment *before* comparing, spend the code as in `/challenge`, then in one transaction delete the TwoFactor record, every TrustedDevice row and the user's other sessions, and email the user
+- Throttle per user with the limiter's atomic increment *before* comparing, spend the code as in `/challenge`, then in one transaction lock the user row, re-read the calling session (gone: refuse), delete the TwoFactor record, every TrustedDevice row and the user's other sessions, and email the user
 - Return 200
 
 **POST /api/auth/two-factor/challenge**
@@ -83,7 +83,8 @@ Add to **Session** table:
   3. **Consume the challenge** — `DELETE FROM session WHERE id = $1 AND two_factor_verified = false AND expires_at > now()` — so concurrent verifies mint at most one session (`references/pitfalls/single-use-token-race.md`)
   4. Set `failedVerificationCount` to 0 and `lockedUntil` to NULL
   5. Mint through the internal tail of `completeSignIn` (step 1 was its account check): insert a **new** full Session with `twoFactorVerified = true` and `authenticatedAt = now`
-- Return the new token + user, and only now run the side effects of a sign-in. If `trustDevice` was set, insert the TrustedDevice row and its cookie; if that insert fails the sign-in still succeeds and the device is simply not trusted
+  6. If `trustDevice` was set, insert the TrustedDevice row here, not after the commit. A password reset that commits in between deletes the user's trusted devices before this one exists, and it would skip the second factor for 30 days after the reset
+- Return the new token + user, and only now run the side effects of a sign-in. If `trustDevice` was set, set its cookie as well
 
 ## Sign-In Flow Changes
 

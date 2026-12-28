@@ -16,22 +16,42 @@ await db.pendingApproval.update({
   data: { status: 'approved', userId: session.user.id },
 });
 
-// GOOD — claim on first view: one conditional write, affected rows picks the winner
-await db.pendingApproval.updateMany({
+// GOOD — both writes run under the user's lock, after the session is read again there.
+// A password reset takes the same lock, so neither can land just behind it.
+const asOwner = (write) => db.$transaction(async (tx) => {
+  await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${session.user.id} FOR SHARE`;
+  const live = await tx.session.findFirst({
+    where: { id: session.id, userId: session.user.id, expiresAt: { gt: new Date() } },
+  });
+  return live ? write(tx) : null;  // null: the session ended meanwhile, answer 401
+});
+
+// Claim on first view: one conditional write, affected rows picks the winner
+const claimed = await asOwner((tx) => tx.pendingApproval.updateMany({
   where: { code, status: 'pending', userId: null, expiresAt: { gt: new Date() } },
   data: { userId: session.user.id },
-});  // 0 rows changed = another session claimed it first; the write below denies
+}));  // 0 rows changed = another session claimed it first; the write below denies
+if (!claimed) return unauthorized();
 
 // …then at decide time. One handler for approve AND deny; the first decision is final.
 if (decision !== 'approved' && decision !== 'denied') return badRequest('invalid decision');
-const { count } = await db.pendingApproval.updateMany({
+const decided = await asOwner((tx) => tx.pendingApproval.updateMany({
   where: { code, status: 'pending', userId: session.user.id, expiresAt: { gt: new Date() } },
   data: { status: decision },
-});
-if (count !== 1) return badRequest('not claimed by you, already decided, or expired');
+}));
+if (!decided) return unauthorized();
+if (decided.count !== 1) return badRequest('not claimed by you, already decided, or expired');
 ```
 
 A NULL owner can never match `userId = <me>`, so the predicate denies unclaimed rows by itself. Do not split it into read, check, then `update({ where: { code } })`: two open tabs both pass the read, the later write wins, and a request the user **denied** ends up approved while both clicks report success (fixed upstream in the better-auth 1.8 beta, #11772). For the same reason the decision never rewrites the owner — a rejection is not an opening for a second party to take the row.
+
+## An approval is access: end it with the rest
+
+An approved row that nobody has redeemed yet opens the account as surely as a session does. An intruder can approve a code of their own, wait for the owner to reset the password, and redeem it then.
+
+- A password reset, password change or ban deletes the user's approved and claimed rows in its transaction, next to the sessions
+- The claim and the decision each lock the user row and re-read the session in the transaction that writes, as above, or one can land just behind that reset
+- Redeeming is a sign-in: lock the user row, consume the row with one conditional write, and mint through `completeSignIn`, in one transaction
 
 ## Ownership does not stop phishing: show who is asking
 

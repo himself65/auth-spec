@@ -440,17 +440,16 @@ var errSignInRefused = errors.New("sign-in refused")
 // who the user is, then calls this. A check written into one handler instead is skipped
 // by the next method somebody adds. verifiedHash is the stored hash the password was just
 // checked against; other methods pass "".
-func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHash string) (User, string, error) {
-	tx, err := h.db.BeginTx(r.Context(), readCommitted)
-	if err != nil {
-		return User{}, "", err
-	}
-	defer tx.Rollback()
-
+//
+// It runs in the caller's transaction. Whatever else opens the account, such as a trusted
+// device or a handoff code, is inserted by the caller after this returns and before the
+// commit; a sign-in by a mailed link or code consumes it in the same transaction, before
+// this. The token goes to the client only after the commit.
+func (h *AuthHandler) completeSignIn(r *http.Request, tx *sql.Tx, userID, method, verifiedHash string) (User, string, error) {
 	// FOR SHARE: a ban or deletion that commits first is seen here, and one that comes
 	// later waits for this transaction and then finds the new session to delete.
 	var user User
-	err = tx.QueryRowContext(r.Context(),
+	err := tx.QueryRowContext(r.Context(),
 		`SELECT id, email, name, image, email_verified, created_at, updated_at
 		 FROM users WHERE id = $1 FOR SHARE`, userID,
 	).Scan(&user.ID, &user.Email, &user.Name, &user.Image, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt)
@@ -487,10 +486,6 @@ func (h *AuthHandler) completeSignIn(r *http.Request, userID, method, verifiedHa
 
 	token, err := h.createSession(r, tx, user.ID)
 	if err != nil {
-		return User{}, "", err
-	}
-	// The token leaves this function only once its row is stored.
-	if err := tx.Commit(); err != nil {
 		return User{}, "", err
 	}
 	return user, token, nil
@@ -628,13 +623,23 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, token, err := h.completeSignIn(r, userID, methodPassword, storedHash.String)
+	tx, err := h.db.BeginTx(r.Context(), readCommitted)
+	if err != nil {
+		serverError(w, "sign-in: begin", err)
+		return
+	}
+	defer tx.Rollback()
+	user, token, err := h.completeSignIn(r, tx, userID, methodPassword, storedHash.String)
 	if errors.Is(err, errSignInRefused) {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	if err != nil {
 		serverError(w, "sign-in: complete", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		serverError(w, "sign-in: commit", err)
 		return
 	}
 
