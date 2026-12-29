@@ -1,6 +1,6 @@
 ---
 name: find-auth-races
-description: Find login and access bugs that reading the code misses, and prove each one against a running app. Use when the user wants to test their login, password reset, session revocation, account ban, magic link, 2FA or refresh-token code for race conditions, for access that outlives a password reset or a ban, or for one-time links that work twice; wants to check permissions around invitations, roles, team members, API tokens or share links, such as what a removed or demoted member can still do; or asks to "prove", "reproduce", "model-check" or write a TLA+ model of auth code.
+description: Find login and access bugs that reading the code misses, and prove each one against a running app. Use when the user wants to test their login, password reset, session revocation, account ban, magic link, 2FA or refresh-token code for race conditions, for access that outlives a password reset or a ban, for ways a banned or suspended person gets back in, or for one-time links that work twice; wants to check permissions around invitations, roles, team members, API tokens or share links, such as what a removed or demoted member can still do; or asks to "prove", "reproduce", "model-check" or write a TLA+ model of auth code.
 ---
 
 # Find Auth Races
@@ -50,6 +50,16 @@ If the app has teams, roles, invitations, API tokens, share links or staff accou
 | role in the access token | the role in the database | **works for 15 minutes** | same | refused on use, `auth.ts:9` |
 
 Read [references/granted-access.md](references/granted-access.md) for it: more rows, a script that fills in the table, and how to tell a finding from a decision. It also asks what no ending shows: may the giver give this role, and what can the **weakest** token do to its maker's account?
+
+### Can a blocked person come back?
+
+A ban can end everything and still not hold. Suspend a test person, then let them try each way to a working account, one request after the other. No overlap is needed:
+
+- **Every step that opens an account**: accept an invitation, start a trial, pay, be added or imported by an admin, be picked up by a sync job. Search for the writes to the role, the plan and the membership. If a ban only takes the role away, the row looks like a sign-up that was never activated, and these steps lift the ban.
+- **Every way to a second row**: the same address in capitals, stored so by an older version of the app; delete the account and sign up again; another login method. A new row has no ban on it.
+- **What reaches them anyway**: a mail with a link that works without signing in, a push to a phone, an open connection.
+
+Give the test person an address with capitals in the **database** and sign in with it in lower case. Run each step once more after the ban is lifted: it must open the account then, or "still blocked" only means that the step never worked. A second mailbox, or `ann+2@`, is a decision for the user, not a finding.
 
 ### The map
 

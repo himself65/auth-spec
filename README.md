@@ -63,7 +63,7 @@ before.mjs
   BROKEN   200 guesses at a code at the same moment: 200 guesses were checked; the limit is 5
 ```
 
-[examples/stolen-password](examples/stolen-password/) explains each one.
+[examples/stolen-password](examples/stolen-password/) explains each one. A second one, [examples/suspended-account](examples/suspended-account/), needs no stolen password: a person whom staff suspended simply signs in again.
 
 ## Test your own login system
 
@@ -74,6 +74,10 @@ With the plugin installed, ask your agent:
 Or, if your app has teams, roles or API tokens:
 
 > Use find-auth-races on this repository. What can somebody still do after we lower their role or remove them from the team?
+
+Or, if your staff can suspend somebody:
+
+> Use find-auth-races on this repository. Can a suspended person get a working account again?
 
 It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with one command that shows each bug before the fix and its absence after it. Your app's code is not changed to run the tests.
 

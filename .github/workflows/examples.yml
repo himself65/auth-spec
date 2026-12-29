@@ -8,12 +8,17 @@ permissions:
   contents: read
 
 jobs:
-  stolen-password:
+  example:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [stolen-password, suspended-account]
+    name: ${{ matrix.name }}
     defaults:
       run:
-        working-directory: examples/stolen-password
+        working-directory: examples/${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
       - run: npm ci
