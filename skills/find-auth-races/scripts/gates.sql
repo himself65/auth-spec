@@ -5,6 +5,7 @@
 --   select race_gate.add('sessions', 'insert');   -- a gate before each inserted row
 --   select race_gate.add('sessions', 'commit');   -- a gate before the commit of a transaction that wrote the table
 --   select race_gate.close('sessions', 'insert'); -- closed for as long as this connection stays open
+--   select race_gate.close('sessions', 'insert', 1); -- only the first to arrive has to stop; later ones pass
 --   select race_gate.arrived('sessions', 'insert'); -- how many requests are standing at it
 --   select race_gate.blocked();                   -- how many connections wait for any other lock
 --   select race_gate.open('sessions', 'insert');
@@ -22,10 +23,19 @@ grant usage on schema race_gate to public;
 create function race_gate.key(at_table text, at_point text) returns int language sql stable as
   $$ select hashtext(at_table::regclass::oid::text || ' ' || at_point) $$;
 
+-- How many a closed gate stops; no row means all. The count is a sequence, because a sequence is not rolled back.
+create table race_gate.stops (key int primary key, first int not null);
+create sequence race_gate.arrivals;
+
 -- Shared, so an open gate holds nobody up and requests do not wait for each other here.
 create function race_gate.pass() returns trigger language plpgsql security definer as $$
+declare
+  gate int := race_gate.key(tg_relid::regclass::text, tg_argv[0]);
+  stops int := (select first from race_gate.stops where key = gate);
 begin
-  perform pg_advisory_xact_lock_shared(20260101, race_gate.key(tg_relid::regclass::text, tg_argv[0]));
+  if stops is null or nextval('race_gate.arrivals') <= stops then
+    perform pg_advisory_xact_lock_shared(20260101, gate);
+  end if;
   return case when tg_op = 'DELETE' then old else new end;
 end $$;
 
@@ -42,8 +52,16 @@ begin
   end if;
 end $$;
 
-create function race_gate.close(at_table text, at_point text) returns void language sql as
-  $$ select pg_advisory_lock(20260101, race_gate.key(at_table, at_point)) $$;
+-- Closes the gate, for all or for the first few to arrive. Only the gate closed last can count. It counts rows, so
+-- a request that writes two rows arrives twice, and so do rows you insert yourself: seed first, then close. Open a
+-- gate before you close it another way. Not inside a transaction: the requests must see the number.
+create function race_gate.close(at_table text, at_point text, first int default null) returns void language plpgsql security definer as $$
+begin
+  perform pg_advisory_lock(20260101, race_gate.key(at_table, at_point));
+  delete from race_gate.stops;
+  insert into race_gate.stops select race_gate.key(at_table, at_point), close.first where close.first is not null;
+  perform setval('race_gate.arrivals', 1, false);
+end $$;
 create function race_gate.open(at_table text, at_point text) returns boolean language sql as
   $$ select pg_advisory_unlock(20260101, race_gate.key(at_table, at_point)) $$;
 

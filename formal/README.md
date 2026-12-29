@@ -11,15 +11,16 @@ It needs Java. It first checks the design, then puts known mistakes back in one 
 ```bash
 node formal/compare.mjs
 node --test formal/flows.test.mjs
+node --test formal/template.test.mjs
 ```
 
-The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows, and that it notices when a lock, a second look or a delete is taken out of `flows.json`.
+The first gives the same requests, with the same mistakes, to TLC and to the checker that ships with the `find-auth-races` skill, and compares the answers pair by pair. The second tests what only that checker knows, and that it notices when a lock, a second look or a delete is taken out of `flows.json`. The third is about the small TLA+ template that the skill gives to its users: it must run, every defect in it must be caught, and its runner must notice a model that is not in order.
 
 ```bash
 node formal/prove.mjs
 ```
 
-This one is about any number of requests. It needs [Lean 4](https://lean-lang.org/install) and is explained [below](#the-proof). `pnpm formal` runs all four.
+This one is about any number of requests. It needs [Lean 4](https://lean-lang.org/install) and is explained [below](#the-proof). `pnpm formal` runs them all.
 
 ## What it covers
 
