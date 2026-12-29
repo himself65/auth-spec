@@ -41,7 +41,7 @@ Writing auth yourself helps you understand how it actually works — password ha
 | Skill | Description | Platform |
 |---|---|---|
 | [create-auth](skills/create-auth/) | Scaffold sign-up, sign-in, session, and sign-out endpoints with security best practices | All |
-| [find-auth-races](skills/find-auth-races/) | Find login bugs that only show when requests overlap, and prove them against your running app | Any language; PostgreSQL |
+| [find-auth-races](skills/find-auth-races/) | Find login bugs that reading the code misses, such as access that outlives a password reset, and prove them against your running app | Any language; PostgreSQL |
 | [security-best-practice](skills/security-best-practice/) | Audit and harden your auth code against OWASP top 10 and common security pitfalls | All |
 
 ## Test your own login system
@@ -60,7 +60,7 @@ To install only this skill:
 npx skills add himself65/auth-spec --skill find-auth-races
 ```
 
-Nothing to install: paste [prompts/find-auth-bugs.md](prompts/find-auth-bugs.md) into your coding agent. The skill is faster and steadier, because it brings its own checker and test tools.
+Without the skill, paste [prompts/find-auth-bugs.md](prompts/find-auth-bugs.md) into your coding agent. It needs Java. The skill brings its own checker and test tools; with the prompt, the agent writes them.
 
 You can also use the program alone: `node skills/find-auth-races/scripts/check-flows.mjs auth-flows.json`. [flow-map.md](skills/find-auth-races/references/flow-map.md) describes the file.
 

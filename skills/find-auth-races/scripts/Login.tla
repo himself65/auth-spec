@@ -14,10 +14,10 @@ Guesses  == {"guess1", "guess2"}
 Requests == {"login", "link", "ask"} \cup Guesses
 VARIABLES pc,      \* pc[r]: the next statement of request r; "ok" or "refused" at the end
           user,    \* the user row, committed
-          rows,    \* rows of other tables, committed: <<kind, whose>>
+          rows,    \* rows of other tables, committed: <<kind, whose, made by>>. No two inserts may make the same row.
           lock,    \* who holds the lock on the user row, or "none"
           tx,      \* tx[r]: what r has written and not committed. Nobody else sees it.
-          seen     \* seen[r]: what r remembers from earlier statements
+          seen     \* seen[r]: what r remembers. Find overwrites seen[r].rows; for more, add a field.
 vars == <<pc, user, rows, lock, tx, seen>>
 
 \* Two accounts. "squatted": a thief signed up with the owner's address, which nobody has proven yet.
@@ -26,33 +26,37 @@ Squatted == [start |-> "squatted", pw |-> "known", verified |-> FALSE, second |-
 Owned    == [start |-> "owned",    pw |-> "known", verified |-> TRUE,  second |-> TRUE,  tries |-> 0]
 Limit    == 1                                 \* guesses allowed at a code
 Init == /\ user \in {Squatted, Owned}
-        /\ rows = {<<"link", "old">>} \cup (IF user.verified THEN {} ELSE {<<"session", "thief">>})
+        /\ rows = {<<"link", "owner", "before">>}
+                  \cup (IF user.verified THEN {} ELSE {<<"session", "thief", "before">>})
         /\ pc = [r \in Requests |-> IF r = "ask" THEN "lock" ELSE "start"]
         /\ lock = "none"
         /\ tx = [r \in Requests |-> [user |-> user, add |-> {}, del |-> {}]]
         /\ seen = [r \in Requests |-> [user |-> user, rows |-> {}]]
-Kind(k) == {x \in rows : x[1] = k}
 
 \* ---- How the database behaves. Keep this part.
+At(r, step)  == pc[r] = step
 Go(r, next)  == pc' = [pc EXCEPT ![r] = next]
-\* SELECT ... FOR UPDATE or FOR NO KEY UPDATE on the user row, or an UPDATE of it. Returns the row fresh.
-\* An INSERT that refers to the user waits only for FOR UPDATE and DELETE; here nobody uses those.
-Lock(r, next) == /\ lock = "none" /\ lock' = r /\ tx' = [tx EXCEPT ![r].user = user]
-                 /\ Go(r, next) /\ UNCHANGED <<user, rows, seen>>
-\* DELETE and UPDATE take two steps: they find committed rows, then wait for whoever is changing one of them.
+\* What a statement of r sees: committed rows and its own writes.
+Mine(r)      == (rows \ tx[r].del) \cup tx[r].add
+Of(S, k)     == {x \in S : x[1] = k}
+\* SELECT ... FOR UPDATE or FOR NO KEY UPDATE on the user row, or an UPDATE of it. Afterwards tx[r].user is the
+\* fresh row, and later writes to it change tx[r].user. An INSERT that refers to the user waits only for FOR UPDATE,
+\* a DELETE, or an UPDATE of a column with a unique index, such as the email. Nobody does that here.
+Lock(r, next) == /\ lock \in {"none", r} /\ lock' = r /\ Go(r, next)
+                 /\ tx' = (IF lock = r THEN tx ELSE [tx EXCEPT ![r].user = user]) /\ UNCHANGED <<user, rows, seen>>
+\* DELETE and UPDATE take two steps: they find rows, then wait for whoever is changing one of them.
 \* Rows committed during the wait are missed, and a row deleted during the wait no longer matches.
 Find(r, S, next) == /\ seen' = [seen EXCEPT ![r].rows = S] /\ Go(r, next) /\ UNCHANGED <<user, rows, lock, tx>>
-Matched(r)       == seen[r].rows \cap rows
+Matched(r)       == seen[r].rows \cap Mine(r)
 Delete(r, next)  == /\ \A q \in Requests \ {r} : tx[q].del \cap Matched(r) = {}
-                    /\ tx' = [tx EXCEPT ![r].del = @ \cup Matched(r)]
+                    /\ tx' = [tx EXCEPT ![r].del = @ \cup (Matched(r) \cap rows), ![r].add = @ \ Matched(r)]
                     /\ Go(r, next) /\ UNCHANGED <<user, rows, lock, seen>>
 Insert(r, x, next) == /\ tx' = [tx EXCEPT ![r].add = @ \cup {x}] /\ Go(r, next) /\ UNCHANGED <<user, rows, lock, seen>>
-Finish(r, how)   == /\ Go(r, how) /\ lock' = (IF lock = r THEN "none" ELSE lock)
+EndTx(r, next)   == /\ Go(r, next) /\ lock' = (IF lock = r THEN "none" ELSE lock)
                     /\ tx' = [tx EXCEPT ![r].add = {}, ![r].del = {}] /\ UNCHANGED seen
-Commit(r)        == /\ rows' = (rows \ tx[r].del) \cup tx[r].add
-                    /\ user' = (IF lock = r THEN tx[r].user ELSE user) /\ Finish(r, "ok")
-Rollback(r)      == UNCHANGED <<user, rows>> /\ Finish(r, "refused")
-At(r, step)      == pc[r] = step
+\* Also after a single statement outside a transaction. next is "ok", or the first step of what follows.
+Commit(r, next)  == /\ rows' = Mine(r) /\ user' = (IF lock = r THEN tx[r].user ELSE user) /\ EndTx(r, next)
+Rollback(r)      == UNCHANGED <<user, rows>> /\ EndTx(r, "refused")
 
 \* ---- login: the thief, with the password.
 Login == LET r == "login" IN
@@ -66,19 +70,19 @@ Login == LET r == "login" IN
   \/ /\ At(r, "again")
      /\ IF tx[r].user.pw # seen[r].user.pw /\ ~Has("login-without-recheck") THEN Rollback(r)
         ELSE Go(r, "insert") /\ UNCHANGED <<user, rows, lock, tx, seen>>
-  \* INSERT INTO sessions, or a challenge for the second step; COMMIT              @ session.ts:12
-  \/ At(r, "insert") /\ Insert(r, <<IF seen[r].user.second THEN "challenge" ELSE "session", "thief">>, "commit")
-  \/ At(r, "commit") /\ Commit(r)
+  \* INSERT INTO sessions, or a challenge for the second step                      @ session.ts:12
+  \/ At(r, "insert") /\ Insert(r, <<IF seen[r].user.second THEN "challenge" ELSE "session", "thief", r>>, "commit")
+  \/ At(r, "commit") /\ Commit(r, "ok")                                          \* COMMIT
 
 \* ---- link: the owner opens the sign-in link from the mail, which proves the address.
 Link == LET r == "link" IN
   \* SELECT the link                                                              @ link.ts:15
-  \/ At(r, "start") /\ Find(r, Kind("link"), IF Kind("link") = {} THEN "refused"
-                                             ELSE IF Has("link-before-user") THEN "use" ELSE "lock")
+  \/ At(r, "start") /\ Find(r, Of(rows, "link"), IF Of(rows, "link") = {} THEN "refused"
+                                                 ELSE IF Has("link-before-user") THEN "use" ELSE "lock")
   \* BEGIN; SELECT ... FOR NO KEY UPDATE                                          @ link.ts:21
   \/ At(r, "lock") /\ Lock(r, IF Has("link-before-user") THEN "claim" ELSE "find")
   \* DELETE FROM links WHERE id = ... RETURNING                                    @ link.ts:22
-  \/ At(r, "find") /\ Find(r, seen[r].rows \cap rows, "use")
+  \/ At(r, "find") /\ Find(r, Of(seen[r].rows, "link") \cap Mine(r), "use")
   \/ At(r, "use") /\ Matched(r) # {} /\ Delete(r, IF Has("link-before-user") THEN "lock" ELSE "claim")
   \/ At(r, "use") /\ Matched(r) = {} /\ Rollback(r)
   \* the first proof of the address: UPDATE users SET verified, password = NULL    @ link.ts:27
@@ -88,20 +92,20 @@ Link == LET r == "link" IN
      /\ Go(r, IF tx[r].user.verified \/ Has("claim-keeps-sessions") THEN "insert" ELSE "sweep")
      /\ UNCHANGED <<user, rows, lock, seen>>
   \* DELETE FROM sessions                                                         @ link.ts:28
-  \/ At(r, "sweep") /\ Find(r, Kind("session"), "delete")
+  \/ At(r, "sweep") /\ Find(r, Of(Mine(r), "session"), "delete")
   \/ At(r, "delete") /\ Delete(r, "insert")
-  \* INSERT INTO sessions, or a challenge for the second step; COMMIT              @ session.ts:12
+  \* INSERT INTO sessions, or a challenge for the second step                      @ session.ts:12
   \/ At(r, "insert") /\ Insert(r, <<IF tx[r].user.second /\ ~Has("link-skips-2fa") THEN "challenge" ELSE "session",
-                                    "owner">>, "commit")
-  \/ At(r, "commit") /\ Commit(r)
+                                    "owner", r>>, "commit")
+  \/ At(r, "commit") /\ Commit(r, "ok")                                          \* COMMIT
 
 \* ---- ask: somebody asks for a new link, which replaces the old one.
 Ask == LET r == "ask" IN
-  \/ At(r, "lock")   /\ Lock(r, "find")                       \* BEGIN; SELECT ... FOR NO KEY UPDATE @ send-link.ts:9
-  \/ At(r, "find")   /\ Find(r, Kind("link"), "delete")       \* DELETE FROM links                  @ send-link.ts:10
-  \/ At(r, "delete") /\ Delete(r, "insert")                   \* the same DELETE
-  \/ At(r, "insert") /\ Insert(r, <<"link", "new">>, "commit") \* INSERT INTO links; COMMIT          @ send-link.ts:11
-  \/ At(r, "commit") /\ Commit(r)
+  \/ At(r, "lock")   /\ Lock(r, "find")                      \* BEGIN; SELECT ... FOR NO KEY UPDATE @ send-link.ts:9
+  \/ At(r, "find")   /\ Find(r, Of(Mine(r), "link"), "delete") \* DELETE FROM links                @ send-link.ts:10
+  \/ At(r, "delete") /\ Delete(r, "insert")                  \* the same DELETE, once nobody else holds the link
+  \/ At(r, "insert") /\ Insert(r, <<"link", "owner", r>>, "commit") \* INSERT INTO links           @ send-link.ts:11
+  \/ At(r, "commit") /\ Commit(r, "ok")                      \* COMMIT
 
 \* ---- guess: one try at a code. "ok" means that the guess was compared.
 Guess(r) ==
@@ -110,9 +114,10 @@ Guess(r) ==
      /\ IF user.tries < Limit THEN user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
                               ELSE UNCHANGED user /\ Go(r, "refused")
      /\ UNCHANGED <<rows, lock, tx, seen>>
-  \* the defect: SELECT tries, compare it in the code, then UPDATE
+  \* the defect: SELECT tries and compare it in the code
   \/ /\ At(r, "start") /\ Has("count-after-check") /\ Go(r, IF user.tries < Limit THEN "count" ELSE "refused")
      /\ UNCHANGED <<user, rows, lock, tx, seen>>
+  \* the defect: then UPDATE users SET tries = tries + 1
   \/ /\ At(r, "count") /\ lock = "none" /\ user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
      /\ UNCHANGED <<rows, lock, tx, seen>>
 
@@ -121,11 +126,12 @@ Ended == (\A r \in Requests : pc[r] \in {"ok", "refused"}) /\ UNCHANGED vars
 Next  == Login \/ Link \/ Ask \/ (\E r \in Guesses : Guess(r)) \/ Ended
 Spec  == Init /\ [][Next]_vars
 
-\* RULES. Every definition from here on is checked in every state.
+\* RULES. Every definition from here on is checked in every state. Put helpers above this line.
 \* Once the owner has proven the address, nothing the thief put on the account works.
-NothingPlanted == user.start = "squatted" /\ user.verified => user.pw # "known" /\ <<"session", "thief">> \notin rows
+NothingPlanted == user.start = "squatted" /\ user.verified =>
+                    user.pw # "known" /\ \A x \in Of(rows, "session") : x[2] # "thief"
 \* With two-step verification on, no first step gives a full session.
-SecondStep     == user.start = "owned" => Kind("session") = {}
+SecondStep     == user.start = "owned" => Of(rows, "session") = {}
 \* No more guesses are compared than the limit allows.
 GuessLimit     == Cardinality({r \in Guesses : pc[r] = "ok"}) <= Limit
 ====

@@ -37,8 +37,39 @@ test("a rule too weak to notice a defect fails", async () => {
 });
 
 test("a request that never gets through fails", async () => {
-  const { faults } = await checkModel(edit('Insert(r, <<"link", "new">>, "commit")', 'Insert(r, <<"link", "new">>, "refused")'), jar);
+  const { faults } = await checkModel(edit('Insert(r, <<"link", "owner", r>>, "commit")', 'Insert(r, <<"link", "owner", r>>, "refused")'), jar);
   assert.ok(faults.includes("ask: never succeeds, so nothing about it was tried"));
+});
+
+test("a hyphen in a name, and a space, come out right", async () => {
+  const { faults, code } = await checkModel(template.replaceAll('"ask"', '"ask-link"').replaceAll('"link-before-user"', '"link before user"')
+    .replace('CodeDefects == {"claim-keeps-password"}', 'CodeDefects == {"link before user"}'), jar);
+  assert.deepEqual(faults, []);
+  assert.match(code[0].trace, /ask-link: lock -> find {3}BEGIN/);
+});
+
+test("a defect that is not listed, and a rule under a second heading, are not passed over", async () => {
+  const { faults, code } = await checkModel(edit('Has("link-skips-2fa")', 'Has("link-skips-tfa")').replace("====\n", "\\* RULES, more\nExtra == user.tries > 0\n====\n"), jar);
+  assert.ok(faults.includes('"link-skips-tfa" is not in AllDefects, so it was never tried'));
+  assert.ok(faults.some((fault) => fault.startsWith("no defects: breaks Extra\n  already at the start")));
+  assert.ok(code.some((result) => result.broken === "Extra"));
+});
+
+test("a sweep misses a session that was replaced while it waited", async () => {
+  // A request that swaps the thief's session for a new one without the user lock, as a careless rotation does.
+  const { code } = await checkModel(withCode('"rotate-without-lock"').replace('AllDefects  == {', 'AllDefects  == {"rotate-without-lock", ')
+    .replace('Requests == {', 'Requests == {"rotate", ')
+    .replace("\\* Without this last line", `Rotate == LET r == "rotate" IN
+  \\/ At(r, "start") /\\ Find(r, {x \\in Of(rows, "session") : x[2] = "thief"}, IF Has("rotate-without-lock") THEN "delete" ELSE "lock")
+  \\/ At(r, "lock") /\\ Lock(r, "delete")
+  \\/ At(r, "delete") /\\ Matched(r) # {} /\\ Delete(r, "insert")
+  \\/ At(r, "delete") /\\ Matched(r) = {} /\\ Rollback(r)
+  \\/ At(r, "insert") /\\ Insert(r, <<"session", "thief", r>>, "commit")
+  \\/ At(r, "commit") /\\ Commit(r, "ok")
+
+\\* Without this last line`).replace("Next  == Login", "Next  == Rotate \\/ Login"), jar);
+  assert.deepEqual(code.map((result) => result.broken), ["NothingPlanted"]);
+  assert.match(code[0].trace, /<<"session", "thief", "rotate">>/);
 });
 
 test("the prompt carries the same template", () => {

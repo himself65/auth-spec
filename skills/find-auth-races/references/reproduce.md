@@ -18,6 +18,12 @@ A gate is a trigger that waits for an advisory lock. `gates.sql` adds them, and 
 
 Then wait until the request **is** there, by asking `race_gate.arrived(…)`, or `race_gate.blocked()` when it must wait for a lock of the other. Never sleep a fixed time and hope.
 
+**Both requests write the gated table?** The thief's sign-in and the owner's sign-in link both insert a session, and a plain gate stops both. That looks as if a lock protected the account. Close it for the first one only, `race_gate.close('sessions', 'insert', 1)`, start the thief, wait for `arrived`, then start the owner. The gate counts rows.
+
+**A `DELETE` that finds nothing fires no trigger.** Gate the commit of a table that the request does write.
+
+**A limit on guesses**: gate the `update` of the counter and send more wrong guesses than the limit. The first stands at the gate and holds the row, so the others show in `blocked()`, up to the size of the app's connection pool. Open the gate and count the answers that say "wrong code".
+
 Which statement to stop at comes from the trace: find the last line of request A before request B starts to matter, and stop A at its next write.
 
 ## Example
@@ -62,7 +68,7 @@ async function waitFor(count, want, request) {
 let email, resetToken, signInToken;
 beforeEach(async () => {
   email = `${randomUUID()}@example.com`;
-  // Yours: insert the rows, with the app's own hash function for the password and the hash of tokens you make up.
+  // Yours: use the app's own endpoints and read the tokens from its log, or insert the rows with its hash functions.
   ({ resetToken, signInToken } = await seedUser(email, "old"));
 });
 
@@ -107,7 +113,7 @@ Outside the app's folder `pg` does not resolve; use `createRequire` on the app's
 ## When it does not work
 
 - **The request never reaches the gate.** The app talks to another database, writes another table, or refuses earlier. Send the request alone first.
-- **Everything hangs.** The app has one connection, or the second request needs the same gate. Give the pool at least three connections; gate the statement only the first request runs.
+- **Everything hangs.** The app has one connection, or the second request needs the same gate. Give the pool at least three connections; close the gate for the first request only.
 - **The second request never ends.** It waits for a lock the first one holds. That is the protection at work: note the line, open the gate, and look at the result.
 - **The token is only in a mail.** Read it from the app's log or a local fake mail server, or insert the hash of one you made up.
 - **A timeout of the app hits first.** Look for `statement_timeout`, `lock_timeout`, an ORM transaction timeout. Such a limit also narrows the window in production; say so.
@@ -119,4 +125,4 @@ The same idea works with other stores: MySQL has `GET_LOCK` in triggers but no t
 
 ## How wide is the window
 
-A gate shows that an order is possible, not how likely it is. Remove the gates first (`drop schema race_gate cascade`): even an open one adds work to every write. Measure the slowest step, usually the password hash, and spread the delays around it: a bug that never showed in an even spread of 0 to 600 ms came up 4 times in 200 when aimed at 260 to 360 ms. Send the pair 30 to 100 times and report "27 of 30 when the sign-in starts 50 ms after the reset". This says more to a reader than any trace. Zero hits do not take back a finding that a gate proved; say that only the gate reached it.
+A gate shows that an order is possible, not how likely it is. Remove the gates first (`drop schema race_gate cascade`): even an open one adds work to every write. Measure the slowest step, usually the password hash, and work out when each commit lands. A reset that hashes first has to start *before* the sign-in it should meet, so try negative delays too, and spread them closely around that point: a bug that never showed in an even spread of 0 to 600 ms came up 4 times in 200 when aimed at 260 to 360 ms. Send the pair 30 to 100 times and report "27 of 30 when the sign-in starts 50 ms after the reset". This says more to a reader than any trace. Zero hits do not take back a finding that a gate proved; say that only the gate reached it.

@@ -23,10 +23,14 @@ node ${CLAUDE_SKILL_DIR}/scripts/tlc.mjs Login.tla
 This needs Node 18 and Java 11. The first run downloads TLC, 2 MB, from the TLA+ project's releases on GitHub and checks its hash. If that is blocked, ask the user for `tla2tools.jar` and set `TLA2TOOLS` to its path. A run that prints an error of TLC instead of a result usually means a typing mistake in the model; `UNCHANGED` missing for one variable is the usual one.
 
 - **One action per SQL statement**, copied from the code as it is, with a comment that ends in ` @ file:line`. The output shows these comments.
-- **Keep the part "How the database behaves".** `Lock`, `Find`, `Delete`, `Insert` and `Commit` follow PostgreSQL at READ COMMITTED. Look up the rules of another database or isolation level and change this part first. In particular, an `INSERT` that refers to the user waits for `FOR UPDATE` on that user, but not for an ordinary `UPDATE`. Model the wait where there is none and you hide the bug.
-- **A statement outside a transaction** changes `rows` or `user` at once, as `Guess` does. So does Redis, and a rollback does not undo that.
-- **Two transactions in one request**: between them it can die. Add an action that ends the request there.
+- **Keep the part "How the database behaves".** `Lock`, `Find`, `Delete`, `Insert` and `Commit` follow PostgreSQL at READ COMMITTED. Look up the rules of another database or isolation level and change this part first. In particular, an `INSERT` that refers to the user waits for `FOR UPDATE` on that user and for an `UPDATE` of a unique column such as the email, but not for any other `UPDATE`. Model a wait where there is none and you hide the bug.
+- **Every `INSERT` makes a row with a name of its own**, `<<"session", "thief", r>>`. If a new session has the name of the old one, a sweep that should miss it deletes it, and the bug is hidden. An `UPDATE` in place keeps the name; put what it changes in a variable of its own.
+- **Read with `Mine(r)`** inside a transaction: a statement sees what its own transaction wrote, as in "delete the passkey, count what is left".
+- **A single statement outside a transaction** still waits for others. Use `Find` and `Delete`, or `Insert`, and then `Commit`. On the user row, check `lock = "none"` first, as `Guess` does. Redis does not wait: change `rows` at once, and a rollback does not undo it.
+- **Two transactions in one request**: `Commit(r, "next step")`. Between them the request can die, so add an action that ends it there.
+- **A request that cannot start** in one of the accounts, because its link was never sent, is refused at its first step. If it just stays put, TLC reports a deadlock.
 - **Name each missing protection** in `AllDefects`: the repaired code is the action without the defect, and `Has("…")` turns the protection off. `CodeDefects` lists those your code lacks today. If it lacks none, leave it `{}`.
+- **Helpers go above the line `\* RULES`**, rules below it, each starting in the first column. The first line of the output names the rules that were checked.
 - **Try all requests together first.** Split them only if TLC takes minutes.
 
 ## Read the result
@@ -34,8 +38,8 @@ This needs Node 18 and Java 11. The first run downloads TLC, 2 MB, from the TLA+
 `tlc.mjs` makes four kinds of runs:
 
 1. No defects: every rule must hold.
-2. Each defect alone: a rule must catch it. "No rule notices it" means that your rules are too weak, or that another protection does the same job. Find out which.
-3. Each request: it must be able to succeed. Otherwise a mistake in the model stops it early, and nothing about it was tried.
+2. Each defect alone: a rule must catch it. "No rule notices it" means that your rules are too weak, or that another protection does the same job. Find out which. Look at the rule it names, too: TLC stops at the first, which need not be the one you meant. "Caught by deadlock" is right only for a defect in the order of locks; anywhere else a step name is mistyped.
+3. Each request: it must be able to succeed, if need be only with the defects in, as an attack that the repaired code refuses. Otherwise a mistake in the model stops it early, and nothing about it was tried.
 4. The code as it is: every rule that breaks, with the shortest order. **These are the candidates for step 3 of the skill**, nothing more.
 
 Do not report the fourth part while one of the first three says FAIL. A rule that breaks with "deadlock" costs a request, not an account: PostgreSQL ends one of the two after a second, and its user sees an error.

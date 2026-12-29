@@ -4,7 +4,7 @@
 //   node tlc.mjs Login.tla --full    with everything TLC printed about the code as it is
 // 1. With no defects, every rule holds and nothing deadlocks.
 // 2. Every defect in AllDefects, on its own, is caught.
-// 3. Every request in Requests can succeed; otherwise it was never really tried.
+// 3. Every request in Requests can succeed, if need be with defects; otherwise it was never really tried.
 // 4. With CodeDefects, the code as it is: every rule that breaks, with the shortest order that breaks it.
 // Exit code: 0 nothing breaks in 4, 1 something does, 2 the model itself is not in order (1 to 3).
 // Needs Node 18 and Java 11. Downloads TLC once and checks its hash; set TLA2TOOLS to use your own jar.
@@ -64,10 +64,11 @@ export async function inParallel(items, work) {
 function shortTrace(out, source) {
   const lines = source.split("\n");
   const at = {};
+  if (!out.includes("State 1:")) return "  already at the start, before any request";
   return out.slice(out.indexOf("State 1:")).split(/^\d+ states generated/m)[0].split(/^State (?=\d+:)/m).slice(1).map((state, i) => {
     const values = Object.fromEntries([...state.matchAll(/^\/\\ (\w+) = ([\s\S]*?)(?=^\/\\ |(?![\s\S]))/gm)].map((m) => [m[1], m[2].replace(/\s+/g, " ").trim()]));
-    const moved = [...(values.pc ?? "").matchAll(/(\w+) \|-> "([^"]*)"/g)]
-      .filter(([, who, to]) => at[who] !== to).map(([, who, to]) => { const from = at[who]; at[who] = to; return `${who}: ${from} -> ${to}`; });
+    const moved = [...(values.pc ?? "").matchAll(/(?:(\w+) \|->|"([^"]+)" :>) "([^"]*)"/g)] // "sign-in" is printed the second way
+      .map(([, plain, quoted, to]) => ["", plain ?? quoted, to]).filter(([, who, to]) => at[who] !== to).map(([, who, to]) => { const from = at[who]; at[who] = to; return `${who}: ${from} -> ${to}`; });
     // The comment at the end of the action, or else the nearest line above it that is only a comment.
     const [first, last] = (state.match(/line (\d+), col \d+ to line (\d+)/) ?? [0, 0, 0]).slice(1).map((n) => n - 1);
     let comment = lines.slice(first, last + 1).find((line) => line.includes("\\*"));
@@ -81,15 +82,15 @@ function shortTrace(out, source) {
 /** All runs for one model. `code` holds what breaks with CodeDefects, `faults` what is wrong with the model itself. */
 export async function checkModel(source, jar, { log = () => {} } = {}) {
   const name = source.match(/^-{4,}\s*MODULE\s+(\w+)/m)?.[1];
-  const rules = source.split(/^\\\* RULES.*$/m)[1]?.match(/^[A-Za-z]\w*(?=\s*==)/gm) ?? [];
+  const below = source.split(/^\\\* RULES.*$/m).slice(1).join("");
+  const rules = below.match(/^[A-Za-z]\w*(?=\s*==)/gm) ?? [];
   if (!name || !rules.length) throw new Error('The model needs a MODULE line, and its rules after a line that starts with "\\* RULES"');
   const wrapper = `---- MODULE Run ----
 EXTENDS ${name}, TLC
 CONSTANTS Which, Who
-Missing == CASE Which = "none" -> {} [] Which = "code" -> CodeDefects [] OTHER -> {Which}
+Missing == CASE Which = "none" -> {} [] Which = "all" -> AllDefects [] Which = "code" -> CodeDefects [] OTHER -> {Which}
 Never == pc[Who] # "ok"
-ASSUME PrintT(<<"defects", AllDefects>>) /\\ PrintT(<<"requests", Requests>>)
-ASSUME CodeDefects \\subseteq AllDefects
+ASSUME PrintT(<<"defects", AllDefects>>) /\\ PrintT(<<"code", CodeDefects>>) /\\ PrintT(<<"requests", Requests>>)
 ====
 `;
   const run = async (which, { check = rules, who = "", deadlock = true } = {}) => {
@@ -97,22 +98,31 @@ ASSUME CodeDefects \\subseteq AllDefects
       ...(check.length ? [`INVARIANTS ${check.join(" ")}`] : []), `CHECK_DEADLOCK ${deadlock ? "TRUE" : "FALSE"}`].join("\n");
     const out = await runTlc(jar, { [`${name}.tla`]: source, "Run.tla": wrapper, "run.cfg": cfg }, "Run.tla", { args: ["-difftrace"] });
     const broken = out.match(/Invariant (\w+) is violated/)?.[1] ?? (out.includes("Deadlock reached") ? "deadlock" : "");
-    if (!broken && !out.includes("No error has been found")) throw new Error(`TLC did not finish:\n${out}`);
+    if (!broken && !out.includes("No error has been found")) {
+      const said = out.slice(Math.max(0, out.search(/^(Error:|\*\*\*)/m))).split("\n").slice(0, 25).join("\n");
+      throw new Error(`TLC did not finish. It said:\n${said}`);
+    }
     return { out, broken, trace: broken ? shortTrace(out, source) : "", states: out.match(/([\d,]+) distinct states found/g)?.at(-1) };
   };
-  const names = (out, what) => out.match(new RegExp(`<<\\s*"${what}",\\s*\\{([^}]*)\\}`))[1].match(/[^",\s]+/g) ?? [];
+  const names = (out, what) => out.match(new RegExp(`<<\\s*"${what}",\\s*\\{([^}]*)\\}`))[1].match(/(?<=")[^",]+(?=")/g) ?? [];
 
   const faults = [];
   const report = (ok, text) => { if (!ok) faults.push(text); log(`${ok ? "ok  " : "FAIL"} ${text}`); };
+  log(`rules: ${rules.join(", ")}`);
   const design = await run("none");
+  const defects = names(design.out, "defects");
+  const used = [...source.replace(/\\\*.*$/gm, "").matchAll(/\bHas\("([^"]*)"\)/g)].map((m) => m[1]);
+  for (const name of new Set([...used, ...names(design.out, "code")])) if (!defects.includes(name)) report(false, `"${name}" is not in AllDefects, so it was never tried`);
   report(!design.broken, design.broken ? `no defects: breaks ${design.broken}\n${design.trace}` : `no defects: every rule holds, ${design.states}`);
-  await inParallel(names(design.out, "defects"), async (defect) => {
+  await inParallel(defects, async (defect) => {
     const { broken } = await run(defect);
     report(Boolean(broken), `${defect}: ${broken ? `caught by ${broken}` : "no rule notices it"}`);
   });
   await inParallel(names(design.out, "requests"), async (who) => {
-    const { broken } = await run("none", { check: ["Never"], who, deadlock: false });
-    report(Boolean(broken), `${who}: ${broken ? "can succeed" : "never succeeds, so nothing about it was tried"}`);
+    const succeeds = async (which) => Boolean((await run(which, { check: ["Never"], who, deadlock: false })).broken);
+    if (await succeeds("none")) report(true, `${who}: can succeed`);
+    else if (await succeeds("all")) report(true, `${who}: can succeed, but only with defects`);
+    else report(false, `${who}: never succeeds, so nothing about it was tried`);
   });
   // One rule at a time: TLC stops at the first that breaks. The empty entry looks for a deadlock only.
   const code = (await inParallel([...rules, ""], (rule) => run("code", { check: rule ? [rule] : [], deadlock: !rule })))
