@@ -1,7 +1,7 @@
 {
   "name": "auth",
-  "version": "8.0.0",
-  "description": "Auth skills for Claude Code — scaffold hand-rolled auth endpoints, audit auth code against security best practices, and find and reproduce race conditions in login flows",
+  "version": "8.1.0",
+  "description": "Auth skills for Claude Code — scaffold hand-rolled auth endpoints, audit auth code against security best practices, and find and reproduce login and permission bugs",
   "author": {
     "name": "himself65"
   },
