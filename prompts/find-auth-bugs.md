@@ -42,32 +42,36 @@ VARIABLES pc,      \* pc[r]: the next statement of request r; "ok" or "refused" 
           user,    \* the user row, committed
           rows,    \* rows of other tables, committed: <<kind, whose, made by>>. No two inserts may make the same row.
           lock,    \* who holds the lock on the user row, or "none"
+          tries,   \* wrong guesses so far: a column of the row with the code, which nobody else locks here
           tx,      \* tx[r]: what r has written and not committed. Nobody else sees it.
           seen     \* seen[r]: what r remembers. Find overwrites seen[r].rows; for more, add a field.
-vars == <<pc, user, rows, lock, tx, seen>>
+vars == <<pc, user, rows, lock, tries, tx, seen>>
 
 \* Two accounts. "squatted": a thief signed up with the owner's address, which nobody has proven yet.
 \* "owned": the owner's, with two-step verification, and the thief knows the password.
-Squatted == [start |-> "squatted", pw |-> "known", verified |-> FALSE, second |-> FALSE, tries |-> 0]
+Squatted == [start |-> "squatted", pw |-> "known", verified |-> FALSE, second |-> FALSE]
 Owned    == [start |-> "owned",    pw |-> "known", verified |-> TRUE,  second |-> TRUE,  tries |-> 0]
 Limit    == 1                                 \* guesses allowed at a code
 Init == /\ user \in {Squatted, Owned}
         /\ rows = {<<"link", "owner", "before">>}
                   \cup (IF user.verified THEN {} ELSE {<<"session", "thief", "before">>})
         /\ pc = [r \in Requests |-> IF r = "ask" THEN "lock" ELSE "start"]
-        /\ lock = "none"
+        /\ lock = "none" /\ tries = 0
         /\ tx = [r \in Requests |-> [user |-> user, add |-> {}, del |-> {}]]
         /\ seen = [r \in Requests |-> [user |-> user, rows |-> {}]]
 
 \* ---- How the database behaves. Keep this part.
 At(r, step)  == pc[r] = step
-Go(r, next)  == pc' = [pc EXCEPT ![r] = next]
+Step(r, next) == pc' = [pc EXCEPT ![r] = next]
+\* A variable that only a few actions change is named here. Those actions use Step and say what it becomes.
+Go(r, next)  == Step(r, next) /\ UNCHANGED tries
 \* What a statement of r sees: committed rows and its own writes.
 Mine(r)      == (rows \ tx[r].del) \cup tx[r].add
 Of(S, k)     == {x \in S : x[1] = k}
 \* SELECT ... FOR UPDATE or FOR NO KEY UPDATE on the user row, or an UPDATE of it. Afterwards tx[r].user is the
 \* fresh row, and later writes to it change tx[r].user. An INSERT that refers to the user waits only for FOR UPDATE,
-\* a DELETE, or an UPDATE of a column with a unique index, such as the email. Nobody does that here.
+\* a DELETE, or an UPDATE that changes a column with a plain unique index (not one on lower(email), nor one with a
+\* WHERE). Nobody does that here.
 Lock(r, next) == /\ lock \in {"none", r} /\ lock' = r /\ Go(r, next)
                  /\ tx' = (IF lock = r THEN tx ELSE [tx EXCEPT ![r].user = user]) /\ UNCHANGED <<user, rows, seen>>
 \* DELETE and UPDATE take two steps: they find rows, then wait for whoever is changing one of them.
@@ -135,19 +139,18 @@ Ask == LET r == "ask" IN
 
 \* ---- guess: one try at a code. "ok" means that the guess was compared.
 Guess(r) ==
-  \* UPDATE users SET tries = tries + 1 WHERE tries < limit, one statement          @ code.ts:18
-  \/ /\ At(r, "start") /\ ~Has("count-after-check") /\ lock = "none"
-     /\ IF user.tries < Limit THEN user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
-                              ELSE UNCHANGED user /\ Go(r, "refused")
-     /\ UNCHANGED <<rows, lock, tx, seen>>
-  \* the defect: SELECT tries and compare it in the code
-  \/ /\ At(r, "start") /\ Has("count-after-check") /\ Go(r, IF user.tries < Limit THEN "count" ELSE "refused")
+  \* UPDATE codes SET tries = tries + 1 WHERE tries < limit, one statement          @ code.ts:18
+  \/ /\ At(r, "start") /\ ~Has("count-after-check")
+     /\ IF tries < Limit THEN tries' = tries + 1 /\ Step(r, "ok") ELSE Go(r, "refused")
      /\ UNCHANGED <<user, rows, lock, tx, seen>>
-  \* the defect: then UPDATE users SET tries = tries + 1
-  \/ /\ At(r, "count") /\ lock = "none" /\ user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
-     /\ UNCHANGED <<rows, lock, tx, seen>>
+  \* the defect: SELECT tries and compare it in the code
+  \/ /\ At(r, "start") /\ Has("count-after-check") /\ Go(r, IF tries < Limit THEN "count" ELSE "refused")
+     /\ UNCHANGED <<user, rows, lock, tx, seen>>
+  \* the defect: then UPDATE codes SET tries = tries + 1
+  \/ /\ At(r, "count") /\ tries' = tries + 1 /\ Step(r, "ok") /\ UNCHANGED <<user, rows, lock, tx, seen>>
 
-\* Without this last line, TLC would call it a deadlock when every request has ended.
+\* Without this, TLC would call it a deadlock when every request has ended. A request that makes no sense in one of
+\* the accounts can start as "refused" in Init.
 Ended == (\A r \in Requests : pc[r] \in {"ok", "refused"}) /\ UNCHANGED vars
 Next  == Login \/ Link \/ Ask \/ (\E r \in Guesses : Guess(r)) \/ Ended
 Spec  == Init /\ [][Next]_vars
@@ -178,12 +181,12 @@ curl -fsSLO https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tool
 java -cp tla2tools.jar tlc2.TLC -difftrace -config Login.cfg Login.tla
 ```
 
-TLC prints the shortest order of statements that breaks a rule, and stops at the first rule that breaks: check the rules one at a time to see them all. It looks for deadlocks by itself. In PostgreSQL a deadlock ends one of the two requests with an error, so it costs a request, not an account.
+TLC prints the shortest order of statements that breaks a rule, and stops at the first rule that breaks: check the rules one at a time, and the defects one at a time, to see them all. It looks for deadlocks by itself. In PostgreSQL a deadlock ends one of the two requests with an error, so it costs a request, not an account.
 
 How the database behaves, for PostgreSQL at its default level, READ COMMITTED:
 - A statement sees rows that were committed before it began. A DELETE misses rows that another transaction has inserted but not committed, and rows committed while it waited for a lock.
 - SELECT ... FOR UPDATE waits for the lock and then returns the locked row fresh. Rows of other tables joined into that same statement can be stale. A second look must be a separate statement after the lock.
-- An INSERT that refers to the user row waits for FOR UPDATE on that row, and for an UPDATE of a unique column such as the email, but not for any other UPDATE of it.
+- An INSERT that refers to the user row waits for FOR UPDATE on that row, and for an UPDATE that changes a column with a plain unique index. It does not wait for any other UPDATE of it, nor if the index is on lower(email) or has a WHERE.
 - Checking in application code and then writing is two steps. DELETE ... RETURNING, or UPDATE ... WHERE used_at IS NULL with the row count checked, is one.
 - Redis and similar stores write at once, are not part of the transaction, and are not rolled back.
 - A request can die between any two transactions.
@@ -202,7 +205,7 @@ Rules to check, as invariants. Use those that apply:
 Test the model itself, with a small script for the runs:
 - With no defects, every rule holds and nothing deadlocks.
 - With each defect alone, TLC catches it, by the rule you meant. "Deadlock" is right only for a defect in the order of locks; anywhere else a step name is mistyped. A model that never fails proves nothing.
-- For each request, the rule "it never succeeds" (pc[r] # "ok") is broken, if need be with the defects in. Otherwise that request was never really tried.
+- For each request, the rule "it never succeeds" (pc[r] # "ok") is broken. An attack may need the defects for that; a normal sign-in, link or reset must succeed without them. Otherwise that request was never really tried.
 - With the defects of the code as it is, whatever breaks is a candidate. Compare every step of the trace with the code again. A wrong step gives a false alarm. A lock that is in the model but not in the code hides a bug.
 
 STEP 3. REPRODUCE EVERY CANDIDATE
@@ -215,11 +218,11 @@ Start the app against the throwaway database. For a race, hold one request at th
 - If the other request cannot end because it waits for the held one, that is the protection at work. Note the line, let go, and look at the result.
 - Read links and codes from the app's log or a local fake mail server.
 - Judge by what the attacker can do, not by rows left in a table.
-- Write each test as what SHOULD hold. It fails now, which is the proof, and it guards the fix later.
+- Write each test as what SHOULD hold. It fails now, which is the proof, and it guards the fix later. Start its name with DECISION: if only I can judge what it shows.
 - Run controls. Without the overlap, the old password must fail after a reset, and a normal sign-in must work.
-- Ask what it gives. If the same person could get the same thing just after the reset by asking again, or just before it, it is not a finding.
+- For a race, ask what the overlap gives. If the same person would have the same access after the reset without it, the overlap adds nothing: report the plain hole instead, if there is one.
 - If a candidate does not reproduce, find the line that saves it and list it as ruled out, with a test that passes.
-- If you confirm nothing, show that your tests can fail: remove the locks and second looks from a COPY of the app, outside the repository, and run them there.
+- Show that a test which passes could fail, above all if you confirm nothing: remove the locks and second looks from a COPY of the app, outside the repository, and run them there.
 - If you cannot run the app, say so and call the candidates unconfirmed.
 Then drop the triggers, run the pair 50 times or more, and count how often it goes wrong. Measure the slowest step first, usually the password hash, and work out when each commit lands. A reset that hashes first has to start BEFORE the sign-in it should meet, so try negative delays too. Spread them closely: an even spread can miss a real bug every time. Zero hits does not take back a bug you reproduced. It says how narrow the window is.
 

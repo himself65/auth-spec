@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Check a TLA+ model that is laid out like Login.tla, and check that the model can fail.
 //   node tlc.mjs Login.tla           the four runs below
-//   node tlc.mjs Login.tla --full    with everything TLC printed about the code as it is
+//   node tlc.mjs Login.tla --only code         one of them, quicker: none, code, or the name of a defect;
+//                                              shows every rule that it breaks, not only the first
+//   node tlc.mjs Login.tla --full    with everything TLC printed about what breaks
 // 1. With no defects, every rule holds and nothing deadlocks.
 // 2. Every defect in AllDefects, on its own, is caught.
 // 3. Every request in Requests can succeed, if need be with defects; otherwise it was never really tried.
@@ -41,13 +43,17 @@ export function runTlc(jar, files, module, { workers = "1", args = [] } = {}) {
   // Its own temp directory: TLC unpacks modules there, and two starting together would clash.
   const jvm = workers === "1" ? ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"] : ["-XX:+UseParallelGC"];
   return new Promise((resolve, reject) => {
+    const stop = () => { java.kill(); fs.rmSync(dir, { recursive: true, force: true }); process.exit(130); };
+    const signals = ["SIGINT", "SIGTERM"];
     const java = spawn("java", [`-Djava.io.tmpdir=${dir}`, ...jvm, "-cp", jar, "tlc2.TLC",
       "-workers", workers, ...args, "-config", "run.cfg", module], { cwd: dir });
     let out = "";
     java.stdout.on("data", (chunk) => { out += chunk; });
     java.stderr.on("data", (chunk) => { out += chunk; });
+    // Otherwise TLC goes on when this script is stopped, by a time limit for instance.
+    signals.forEach((signal) => process.on(signal, stop));
     java.on("error", reject);
-    java.on("close", () => { fs.rmSync(dir, { recursive: true, force: true }); resolve(out); });
+    java.on("close", () => { signals.forEach((signal) => process.off(signal, stop)); fs.rmSync(dir, { recursive: true, force: true }); resolve(out); });
   });
 }
 
@@ -72,15 +78,15 @@ function shortTrace(out, source) {
     // The comment at the end of the action, or else the nearest line above it that is only a comment.
     const [first, last] = (state.match(/line (\d+), col \d+ to line (\d+)/) ?? [0, 0, 0]).slice(1).map((n) => n - 1);
     let comment = lines.slice(first, last + 1).find((line) => line.includes("\\*"));
-    for (let up = first - 1; !comment && lines[up]?.trim(); up--) if (/^\s*\\\*/.test(lines[up])) comment = lines[up];
-    comment = (comment ?? "").split("\\*").at(-1).trim().replace(/\s{2,}/g, "  ");
-    const shared = ["user", "rows"].filter((name) => values[name]).map((name) => `\n       ${name} = ${values[name]}`).join("");
+    for (let up = first - 1; !comment && lines[up]?.trim() && !/^\w.*==/.test(lines[up]); up--) if (/^\s*\\\*/.test(lines[up])) comment = lines[up];
+    comment = (comment ?? `\\* ${state.match(/<(\w+)/)?.[1] ?? ""}, line ${first + 1}`).split("\\*").at(-1).trim().replace(/\s{2,}/g, "  ");
+    const shared = Object.keys(values).filter((name) => !["pc", "lock", "tx", "seen"].includes(name)).map((name) => `\n       ${name} = ${values[name]}`).join("");
     return `  ${String(i + 1).padStart(2)}. ${i ? `${moved.join(", ")}   ${comment}` : "start"}${shared}`;
   }).join("\n");
 }
 
 /** All runs for one model. `code` holds what breaks with CodeDefects, `faults` what is wrong with the model itself. */
-export async function checkModel(source, jar, { log = () => {} } = {}) {
+export async function checkModel(source, jar, { log = () => {}, only } = {}) {
   const name = source.match(/^-{4,}\s*MODULE\s+(\w+)/m)?.[1];
   const below = source.split(/^\\\* RULES.*$/m).slice(1).join("");
   const rules = below.match(/^[A-Za-z]\w*(?=\s*==)/gm) ?? [];
@@ -108,10 +114,18 @@ ASSUME PrintT(<<"defects", AllDefects>>) /\\ PrintT(<<"code", CodeDefects>>) /\\
 
   const faults = [];
   const report = (ok, text) => { if (!ok) faults.push(text); log(`${ok ? "ok  " : "FAIL"} ${text}`); };
+  // One rule at a time: TLC stops at the first that breaks. The empty entry looks for a deadlock only.
+  const everyRule = async (which) => (await inParallel([...rules, ""], (rule) => run(which, { check: rule ? [rule] : [], deadlock: !rule })))
+    .filter((result) => result.broken);
   log(`rules: ${rules.join(", ")}`);
+  if (only !== undefined) {
+    const known = ["none", "code", ...names((await run("none", { check: [], deadlock: false })).out, "defects")];
+    if (!known.includes(only)) throw new Error(`--only takes one of: ${known.join(", ")}`);
+    return { faults, code: await everyRule(only) };
+  }
   const design = await run("none");
   const defects = names(design.out, "defects");
-  const used = [...source.replace(/\\\*.*$/gm, "").matchAll(/\bHas\("([^"]*)"\)/g)].map((m) => m[1]);
+  const used = [...source.replace(/\(\*[\s\S]*?\*\)|\\\*.*$/gm, "").matchAll(/\bHas\(\s*"([^"]*)"\s*\)/g)].map((m) => m[1]);
   for (const name of new Set([...used, ...names(design.out, "code")])) if (!defects.includes(name)) report(false, `"${name}" is not in AllDefects, so it was never tried`);
   report(!design.broken, design.broken ? `no defects: breaks ${design.broken}\n${design.trace}` : `no defects: every rule holds, ${design.states}`);
   await inParallel(defects, async (defect) => {
@@ -121,21 +135,22 @@ ASSUME PrintT(<<"defects", AllDefects>>) /\\ PrintT(<<"code", CodeDefects>>) /\\
   await inParallel(names(design.out, "requests"), async (who) => {
     const succeeds = async (which) => Boolean((await run(which, { check: ["Never"], who, deadlock: false })).broken);
     if (await succeeds("none")) report(true, `${who}: can succeed`);
-    else if (await succeeds("all")) report(true, `${who}: can succeed, but only with defects`);
+    else if (await succeeds("all")) log(`look ${who}: succeeds only with defects. Right for an attack; a normal request must succeed without`);
     else report(false, `${who}: never succeeds, so nothing about it was tried`);
   });
-  // One rule at a time: TLC stops at the first that breaks. The empty entry looks for a deadlock only.
-  const code = (await inParallel([...rules, ""], (rule) => run("code", { check: rule ? [rule] : [], deadlock: !rule })))
-    .filter((result) => result.broken);
+  const code = await everyRule("code");
   return { faults, code };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
-  const file = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
+  const args = process.argv.slice(2);
+  const only = args.includes("--only") ? args.splice(args.indexOf("--only"), 2)[1] ?? "" : undefined;
+  const file = args.find((arg) => !arg.startsWith("--"));
   try {
-    if (!file) throw new Error("usage: node tlc.mjs Login.tla [--full]");
-    const { faults, code } = await checkModel(fs.readFileSync(file, "utf8"), await findJar(), { log: console.log });
-    console.log(code.length ? "\nThe code as it is:" : "\nThe code as it is: no rule breaks.");
+    if (!file) throw new Error("usage: node tlc.mjs Login.tla [--only none|code|<defect>] [--full]");
+    const { faults, code } = await checkModel(fs.readFileSync(file, "utf8"), await findJar(), { log: console.log, only });
+    const what = only && only !== "code" ? `With ${only === "none" ? "no defects" : only}` : "The code as it is";
+    console.log(code.length ? `\n${what}:` : `\n${what}: no rule breaks.`);
     for (const { broken, trace, out } of code) console.log(`breaks ${broken}\n${process.argv.includes("--full") ? out : trace}`);
     if (faults.length) console.log(`\n${faults.length} FAIL above: put the model in order before you believe the last part.`);
     process.exitCode = faults.length ? 2 : code.length ? 1 : 0;

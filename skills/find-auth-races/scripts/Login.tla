@@ -16,32 +16,36 @@ VARIABLES pc,      \* pc[r]: the next statement of request r; "ok" or "refused" 
           user,    \* the user row, committed
           rows,    \* rows of other tables, committed: <<kind, whose, made by>>. No two inserts may make the same row.
           lock,    \* who holds the lock on the user row, or "none"
+          tries,   \* wrong guesses so far: a column of the row with the code, which nobody else locks here
           tx,      \* tx[r]: what r has written and not committed. Nobody else sees it.
           seen     \* seen[r]: what r remembers. Find overwrites seen[r].rows; for more, add a field.
-vars == <<pc, user, rows, lock, tx, seen>>
+vars == <<pc, user, rows, lock, tries, tx, seen>>
 
 \* Two accounts. "squatted": a thief signed up with the owner's address, which nobody has proven yet.
 \* "owned": the owner's, with two-step verification, and the thief knows the password.
-Squatted == [start |-> "squatted", pw |-> "known", verified |-> FALSE, second |-> FALSE, tries |-> 0]
+Squatted == [start |-> "squatted", pw |-> "known", verified |-> FALSE, second |-> FALSE]
 Owned    == [start |-> "owned",    pw |-> "known", verified |-> TRUE,  second |-> TRUE,  tries |-> 0]
 Limit    == 1                                 \* guesses allowed at a code
 Init == /\ user \in {Squatted, Owned}
         /\ rows = {<<"link", "owner", "before">>}
                   \cup (IF user.verified THEN {} ELSE {<<"session", "thief", "before">>})
         /\ pc = [r \in Requests |-> IF r = "ask" THEN "lock" ELSE "start"]
-        /\ lock = "none"
+        /\ lock = "none" /\ tries = 0
         /\ tx = [r \in Requests |-> [user |-> user, add |-> {}, del |-> {}]]
         /\ seen = [r \in Requests |-> [user |-> user, rows |-> {}]]
 
 \* ---- How the database behaves. Keep this part.
 At(r, step)  == pc[r] = step
-Go(r, next)  == pc' = [pc EXCEPT ![r] = next]
+Step(r, next) == pc' = [pc EXCEPT ![r] = next]
+\* A variable that only a few actions change is named here. Those actions use Step and say what it becomes.
+Go(r, next)  == Step(r, next) /\ UNCHANGED tries
 \* What a statement of r sees: committed rows and its own writes.
 Mine(r)      == (rows \ tx[r].del) \cup tx[r].add
 Of(S, k)     == {x \in S : x[1] = k}
 \* SELECT ... FOR UPDATE or FOR NO KEY UPDATE on the user row, or an UPDATE of it. Afterwards tx[r].user is the
 \* fresh row, and later writes to it change tx[r].user. An INSERT that refers to the user waits only for FOR UPDATE,
-\* a DELETE, or an UPDATE of a column with a unique index, such as the email. Nobody does that here.
+\* a DELETE, or an UPDATE that changes a column with a plain unique index (not one on lower(email), nor one with a
+\* WHERE). Nobody does that here.
 Lock(r, next) == /\ lock \in {"none", r} /\ lock' = r /\ Go(r, next)
                  /\ tx' = (IF lock = r THEN tx ELSE [tx EXCEPT ![r].user = user]) /\ UNCHANGED <<user, rows, seen>>
 \* DELETE and UPDATE take two steps: they find rows, then wait for whoever is changing one of them.
@@ -109,19 +113,18 @@ Ask == LET r == "ask" IN
 
 \* ---- guess: one try at a code. "ok" means that the guess was compared.
 Guess(r) ==
-  \* UPDATE users SET tries = tries + 1 WHERE tries < limit, one statement          @ code.ts:18
-  \/ /\ At(r, "start") /\ ~Has("count-after-check") /\ lock = "none"
-     /\ IF user.tries < Limit THEN user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
-                              ELSE UNCHANGED user /\ Go(r, "refused")
-     /\ UNCHANGED <<rows, lock, tx, seen>>
-  \* the defect: SELECT tries and compare it in the code
-  \/ /\ At(r, "start") /\ Has("count-after-check") /\ Go(r, IF user.tries < Limit THEN "count" ELSE "refused")
+  \* UPDATE codes SET tries = tries + 1 WHERE tries < limit, one statement          @ code.ts:18
+  \/ /\ At(r, "start") /\ ~Has("count-after-check")
+     /\ IF tries < Limit THEN tries' = tries + 1 /\ Step(r, "ok") ELSE Go(r, "refused")
      /\ UNCHANGED <<user, rows, lock, tx, seen>>
-  \* the defect: then UPDATE users SET tries = tries + 1
-  \/ /\ At(r, "count") /\ lock = "none" /\ user' = [user EXCEPT !.tries = @ + 1] /\ Go(r, "ok")
-     /\ UNCHANGED <<rows, lock, tx, seen>>
+  \* the defect: SELECT tries and compare it in the code
+  \/ /\ At(r, "start") /\ Has("count-after-check") /\ Go(r, IF tries < Limit THEN "count" ELSE "refused")
+     /\ UNCHANGED <<user, rows, lock, tx, seen>>
+  \* the defect: then UPDATE codes SET tries = tries + 1
+  \/ /\ At(r, "count") /\ tries' = tries + 1 /\ Step(r, "ok") /\ UNCHANGED <<user, rows, lock, tx, seen>>
 
-\* Without this last line, TLC would call it a deadlock when every request has ended.
+\* Without this, TLC would call it a deadlock when every request has ended. A request that makes no sense in one of
+\* the accounts can start as "refused" in Init.
 Ended == (\A r \in Requests : pc[r] \in {"ok", "refused"}) /\ UNCHANGED vars
 Next  == Login \/ Link \/ Ask \/ (\E r \in Guesses : Guess(r)) \/ Ended
 Spec  == Init /\ [][Next]_vars

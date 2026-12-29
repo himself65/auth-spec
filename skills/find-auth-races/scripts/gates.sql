@@ -53,8 +53,9 @@ begin
 end $$;
 
 -- Closes the gate, for all or for the first few to arrive. Only the gate closed last can count. It counts rows, so
--- a request that writes two rows arrives twice. Not inside a transaction: the requests must see the number.
-create function race_gate.close(at_table text, at_point text, first int default null) returns void language plpgsql as $$
+-- a request that writes two rows arrives twice, and so do rows you insert yourself: seed first, then close. Open a
+-- gate before you close it another way. Not inside a transaction: the requests must see the number.
+create function race_gate.close(at_table text, at_point text, first int default null) returns void language plpgsql security definer as $$
 begin
   perform pg_advisory_lock(20260101, race_gate.key(at_table, at_point));
   delete from race_gate.stops;

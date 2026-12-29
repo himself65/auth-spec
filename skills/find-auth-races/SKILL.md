@@ -78,8 +78,8 @@ Read [references/reproduce.md](references/reproduce.md). In short: start the app
 - **Write each test as what should hold**, so a failing test is the proof and the same test guards the fix. Tell the user so, or red tests look like a broken check. Start the name of a test with `DECISION:` if it shows something only the user can judge.
 - **Run controls.** Without the overlap, the old password must fail after the reset, and a normal sign-in must work. Otherwise the test proves nothing.
 - **A candidate that does not reproduce** gets one more look at the map. Then report it as ruled out, with the line of code that saves it.
-- **Ask what it gives.** Could the same person get the same thing without the overlap, by asking just before or just after? Then it is not a finding, however well it reproduces.
-- **Nothing found?** Show that your tests can fail: take the locks and second looks out of a **copy** of the app, outside the repository, and run them there.
+- **For a race, ask what the overlap gives.** Would the same person have the same access after the reset without it? Then the overlap adds nothing. Report the plain hole instead, if there is one.
+- **Show that a test which passes could fail**, above all if you found nothing: take the locks and second looks out of a **copy** of the app, outside the repository, and run them there.
 - **No way to run the app?** Say so. Report the candidates as unconfirmed, apart from the findings.
 
 ## Step 4: Report

@@ -56,7 +56,7 @@ End a step with ` @ file:line` and it shows up in the output.
 ## Requests
 
 - `ends`: the kinds that must be gone once this request has answered, and with them whatever rests on one. Policy, not code.
-- `leaves`: for a request that ends access or replaces something, such as the password, every other kind, each with the reason: `"leaves": { "passkey": "named in the mail to the owner" }`. The checker insists, because the kind nobody thought of is the most common bug.
+- `leaves`: for a request that ends access or replaces something, such as the password, every kind that is not in `ends`, also the one it replaces, each with the reason: `"leaves": { "passkey": "named in the mail to the owner" }`. The checker insists, because the kind nobody thought of is the most common bug.
 - `keeps`: the kinds of which the caller's own row stays, such as `["session"]` for "change password and sign out my other devices". List them in `ends` as well.
 
 ## Kinds
@@ -74,6 +74,7 @@ End a step with ` @ file:line` and it shows up in the output.
 - **A lock without a second look.** `lock user` alone does not stop a request that decided before it waited. Write `check X` only if the code reads X again after the lock.
 - **The ORM's transaction.** Prisma's `$transaction([...])` and `$transaction(async (tx) => …)` are `begin … commit`; inside the latter, calls on `prisma` instead of `tx` are outside it. In Django and Rails, look for `atomic` and `transaction do`; without them every call commits alone.
 - **Different ways to the same thing.** Password sign-in on the web and in the app are two requests if they are two pieces of code. The reverse holds too: one endpoint that makes either kind of link is two requests.
+- **What decides who gets in**, such as the phone for the second step, is a kind too: `replace phone` where it is set. Put it in `ends` of a reset if the reset should clear it.
 - **Refused on use.** Some access is still there but every endpoint refuses it, such as a session of a disabled user. The map cannot say that. Keep it in `ends`, and rule the candidate out in the report, so that nobody forgets what happens when the account is enabled again.
 - **Sign-up in two commits**, the user and then the session, is `read password`, `insert session`: the session rests on the password just written. The output calls it the one there at the start.
 - **Verifying a request that needs something else first.** A step that reads the caller's session is `read session`, even when a middleware does it.
