@@ -42,13 +42,14 @@ The map is about **one user**. At the start, one row of every kind exists. Names
 | `check X` | Looks for that same X again with a plain `SELECT`, and stops, or skips its writes, when it is gone or replaced. Add `for update`, `for no key update` or `for share` if the statement has it. |
 | `use X` | One statement that spends X and stops when it matched no row: `DELETE … RETURNING`, `UPDATE … WHERE used_at IS NULL`. |
 | `insert X` | Creates an X for this user. |
-| `replace X` | Overwrites the one X a user has, such as the password hash. |
+| `replace X` | Overwrites the one X a user has, such as the password hash. Swapping one token for the next is `use X`, `insert X`. |
 | `replace X if unchanged` | The same, with the old value in the `WHERE`, refusing on no match. |
 | `delete X` | Deletes **all** of the user's X rows; no rows is fine. |
 | `delete one X` | Ends only the X this request read, by its id, and goes on whether or not it was still there. |
 | `delete other X` | The same, but keeps the X this request read. |
 | `lock user` | `SELECT … FOR UPDATE` on the user row. Also `for no key update`, `for share`, `for key share`. |
 | `check user` | Refuses when the account is disabled or gone. |
+| `write back user` | Saves the **whole** user row as this request first read it, or a fixed list of columns: every kind with `"on": "user"` and whether the account is on. Add `or insert` for an upsert, which brings a deleted user back. |
 | `disable user`, `delete user` | Deleting also deletes the rows that refer to the user. |
 
 End a step with ` @ file:line` and it shows up in the output.
@@ -63,10 +64,14 @@ End a step with ` @ file:line` and it shows up in the output.
 
 - `"once": true`: works a single time.
 - `"on": "user"`: stored in a column of the user row, as password hashes often are, so changing it locks that row.
+- `"tied_to": "password"`: carries a copy of the password hash, or a version that changes with it, and is refused once that has changed. Sessions are often made this way, and so are signed links that have no row. Nothing needs to delete them.
 - `"kv": true`: lives in Redis or similar. Written at once, whether or not a transaction is open, and not rolled back.
+
+A kind that no step touches is allowed if it stands in `kinds` and in an `ends` or `leaves`. That is how to write down something the request forgets.
 
 ## Easy to get wrong
 
+- **A save that writes more than it changed.** `user.name = …; save(user)` looks harmless, but many ORMs then write every column, or every one that differs from the database, with the values from when the row was read. A sign-in that stores a counter, a refresh or a new profile picture puts the old password, role and disabled flag back. Log the SQL of these requests and look at the column list. If it names more than the change, write `check user`, `read password`, `write back user`, and make the role a kind too: `"role": { "on": "user" }`, with `replace role` where it is set and `"ends": ["role"]`.
 - **A check without effect.** `UPDATE … SET used_at = now() WHERE id = $1`, or a result whose row count nobody looks at, is `delete one X`, not `use X`: it goes on when the row is gone. Nor is it `delete X`: the user's other links still work.
 - **A check on a value read earlier** (`if (link.usedAt) return`) is no step. It belongs to the `read`.
 - **One `SELECT` that joins** user, password and flags is `check user` followed by `read password`.
@@ -81,7 +86,7 @@ End a step with ` @ file:line` and it shows up in the output.
 
 ## Output
 
-`survives`: a request ends without ending what it should. `opened-late`: something is open that rests on what a request ended. `alive-after-disable`, `used-twice` and `deadlock` say it themselves. "The server dies halfway" means the order needs a crash or an error between two statements that share no transaction.
+What a request never ends comes first, in one line for each request; then the orders that need an overlap; last those that need a crash. `survives`: a request ends without ending what it should. `opened-late`: something is open that rests on what a request ended. `ban-undone`: the account is on again after a request that disabled or deleted it. `alive-after-disable`, `used-twice` and `deadlock` say it themselves. "Only if it dies between two commits" means that no order without a crash or an error was found; one entry stands for everything the same missing transaction leaves behind.
 
 `Proven for any number of requests` lists the kinds for which every request that creates one holds the lock on the user row, has looked again under it at all it rests on, and every request that ends one does so in a single transaction that locks that row for itself first. Instead of the user row, a request may lock a row that the new one rests on, such as the grant of a refresh token, with `check grant for update` or `use grant`. That counts if every request that ends all the tokens also ends all the grants, and deletes the grants in an earlier step. `not proven` gives the first step that does otherwise. It speaks about the map, for PostgreSQL at READ COMMITTED, and is printed only when nothing was found.
 

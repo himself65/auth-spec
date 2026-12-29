@@ -41,7 +41,7 @@ Writing auth yourself helps you understand how it actually works — password ha
 | Skill | Description | Platform |
 |---|---|---|
 | [create-auth](skills/create-auth/) | Scaffold sign-up, sign-in, session, and sign-out endpoints with security best practices | All |
-| [find-auth-races](skills/find-auth-races/) | Find login bugs that reading the code misses, such as access that outlives a password reset, and prove them against your running app | Any language; PostgreSQL |
+| [find-auth-races](skills/find-auth-races/) | Find login and permission bugs that reading the code misses, such as access that outlives a password reset or a removal from the team, and prove them against your running app | Any language; PostgreSQL |
 | [security-best-practice](skills/security-best-practice/) | Audit and harden your auth code against OWASP top 10 and common security pitfalls | All |
 
 ## See it for yourself
@@ -71,9 +71,13 @@ With the plugin installed, ask your agent:
 
 > Use find-auth-races on this repository. Can anyone stay in an account after a password reset or a ban?
 
+Or, if your app has teams, roles or API tokens:
+
+> Use find-auth-races on this repository. What can somebody still do after we lower their role or remove them from the team?
+
 It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with one command that shows each bug before the fix and its absence after it. Your app's code is not changed to run the tests.
 
-It starts with a table that needs no overlap at all: for each thing that opens an account, does a reset, a password change and a ban end it? For rules that a list of steps cannot express, such as skipping two-step verification or a password planted by somebody who signed up with your address, it has a [TLA+ template](skills/find-auth-races/references/tla.md).
+It starts with two tables that need no overlap at all. For each thing that opens an account: does a reset, a password change and a ban end it? And for everything somebody handed out or started, such as an invitation, an API token or a pending transfer: what happens to it when that person is demoted, removed or disabled? For rules that a list of steps cannot express, such as skipping two-step verification or a password planted by somebody who signed up with your address, it has a [TLA+ template](skills/find-auth-races/references/tla.md).
 
 To install only this skill:
 

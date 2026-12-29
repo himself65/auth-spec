@@ -71,6 +71,55 @@ test("refuses a map that would hide something", () => {
   bad({ a: { steps: ["check session"] } }, /before any "read session"/);
 });
 
+const ROLE = { password: { on: "user" }, role: { on: "user" } };
+const DEMOTE = { ends: ["role"], leaves: { password: "not what a demotion is about" }, steps: ["replace role"] };
+
+test("finds a save of the whole user row that puts the old password and role back", () => {
+  const save = { steps: ["check user", "read password", "write back user"] };
+  const reset = { ends: ["password"], leaves: { role: "stays" }, steps: ["replace password"] };
+  assert.deepEqual(found({ save, reset }, ROLE), ["survives password: save + reset"]);
+  assert.deepEqual(found({ save, demote: DEMOTE }, ROLE), ["survives role: save + demote"]);
+  // It is the overlap, not the save: read again under the lock, nothing old is written.
+  const locked = { steps: ["begin", "lock user", "read password", "write back user", "commit"] };
+  assert.deepEqual(found({ save: locked, reset, demote: DEMOTE }, ROLE), []);
+});
+
+test("finds a save of the whole user row that undoes a ban, and an upsert that undoes a deletion", () => {
+  const save = { steps: ["check user", "read password", "write back user"] };
+  const upsert = { steps: ["check user", "read password", "write back user or insert"] };
+  const ban = { ends: [], leaves: { password: "refused on use" }, steps: ["disable user"] };
+  const remove = { ends: ["password"], steps: ["delete user"] };
+  const kinds = { password: { on: "user" } };
+  assert.deepEqual(found({ save, ban }, kinds), ["ban-undone : save + ban"]);
+  assert.deepEqual(found({ save, remove }, kinds), []);
+  assert.ok(found({ upsert, remove }, kinds).includes("ban-undone : upsert + remove"));
+});
+
+test("a session that carries a copy of the password hash ends with it", () => {
+  const signIn = { steps: ["read password", "insert session"] };
+  const reset = { ends: ["password", "session"], steps: ["replace password"] };
+  assert.ok(found({ signIn, reset }).length);
+  assert.deepEqual(found({ signIn, reset }, { session: { tied_to: "password" } }), []);
+  const { proven } = checkMap({ kinds: { session: { tied_to: "password" } }, requests: { signIn, reset } });
+  assert.match(proven.why.session, /refused on use, not deleted/);
+});
+
+test("prefers an order without a crash to a shorter one with a crash", () => {
+  const { problems } = checkMap({ requests: { "sign-in": { steps: ["read password", "insert session"] }, reset: { ends: RESET.ends, steps: ["replace password", "delete session"] } } });
+  const late = problems.filter((p) => p.kind === "session" && p.requests.length === 2);
+  assert.ok(late.some((p) => !p.died), JSON.stringify(late));
+  assert.ok(problems.findIndex((p) => p.died) === -1 || problems.findIndex((p) => p.died) > problems.findIndex((p) => !p.died));
+});
+
+test("a kind that nothing ends may stand in the map without a step", () => {
+  assert.deepEqual(found({ reset: { ...RESET, ends: [...RESET.ends, "device"] } }, { device: {} }), ["survives device: reset"]);
+  assert.throws(() => found({ reset: RESET }, { device: {} }), /mentions "device"/);
+});
+
+test("reports several mistakes in a map at once", () => {
+  assert.throws(() => found({ a: { steps: ["check session"] }, b: { steps: ["write back user"] } }), (error) => /a: "check session" comes before/.test(error.message) && /b: "write back user" comes before/.test(error.message));
+});
+
 const proven = (requests, kinds = {}) => checkMap({ kinds, requests }).proven;
 
 test("says what holds for any number of requests", () => {
