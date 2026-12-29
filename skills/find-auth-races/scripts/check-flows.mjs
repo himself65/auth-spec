@@ -21,7 +21,11 @@ const GRAMMAR = [
   [/^delete one (\w+)$/, (m) => ({ op: "delete-one", kind: m[1] })],
   [/^delete (other )?(\w+)$/, (m) => ({ op: "delete", kind: m[2], other: Boolean(m[1]) })],
   [/^replace (\w+)( if unchanged)?$/, (m) => ({ op: "replace", kind: m[1], cas: Boolean(m[2]) })],
+  [/^write back user( or insert)?$/, (m) => ({ op: "write-back", upsert: Boolean(m[1]) })],
 ];
+const LOOKS = ["check-user", "read", "use"]; // the steps that can be the first to load the user row
+
+const DIES = "the server dies or the request fails here";
 
 export class MapError extends Error {}
 
@@ -29,10 +33,12 @@ export function parseMap(map) {
   const problems = [];
   const requests = {};
   const kinds = {};
-  const kindOf = (name) => (kinds[name] ??= { name, single: false, once: false, kv: false, on: "", ...map.kinds?.[name] });
+  const kindOf = (name) => (kinds[name] ??= { name, single: false, once: false, kv: false, on: "", tied_to: "", ...map.kinds?.[name] });
   for (const [name, entry] of Object.entries(map.requests ?? {})) {
     let open = false;
+    let loaded = false;
     const inserted = new Set();
+    const known = new Set();
     const steps = (entry.steps ?? []).map((line) => {
       const [text, at = ""] = line.split(/\s+@\s+/);
       const rule = GRAMMAR.find(([pattern]) => pattern.test(text.trim()));
@@ -44,6 +50,10 @@ export function parseMap(map) {
         if (inserted.has(step.kind)) problems.push(`${name}: writes ${step.kind} twice; split it into two requests`);
         inserted.add(step.kind);
       }
+      if ((step.op === "check" || step.op === "delete-one") && !known.has(step.kind)) problems.push(`${name}: "${step.text}" comes before any "read ${step.kind}"`);
+      if (step.op === "read" || step.op === "use") known.add(step.kind);
+      if (step.op === "write-back" && !loaded) problems.push(`${name}: "${step.text}" comes before anything that reads the user row, such as "check user" or "read password"`);
+      loaded ||= LOOKS.includes(step.op) && (!step.kind || kinds[step.kind].on === "user");
       if (step.op === "begin" ? open : step.op === "commit" && !open) problems.push(`${name}: "${step.op}" out of place`);
       if (step.op === "begin" || step.op === "commit") open = step.op === "begin";
       return step;
@@ -53,16 +63,22 @@ export function parseMap(map) {
     requests[name] = { name, steps, ends: entry.ends ?? [], closes: [], keeps: entry.keeps ?? [], leaves: Object.keys(entry.leaves ?? {}) };
   }
   if (!Object.keys(requests).length) problems.push("the map has no requests");
-  for (const name of Object.keys(map.kinds ?? {})) if (!kinds[name]) problems.push(`kinds: no step uses "${name}"`);
+  // A kind that no step touches is fine once a request says what it does about it: nothing ends it, or it stays on purpose.
+  const named = Object.values(requests).flatMap((r) => [...r.ends, ...r.leaves]);
+  for (const name of Object.keys(map.kinds ?? {})) {
+    if (named.includes(name)) kindOf(name);
+    if (!kinds[name]) problems.push(`kinds: no step, "ends" or "leaves" mentions "${name}"`);
+  }
+  for (const { name, tied_to: other } of Object.values(kinds)) if (other && !kinds[other]?.single) problems.push(`${name}: tied to "${other}", which no request replaces`);
   for (const request of Object.values(requests)) {
     for (const kind of [...request.ends, ...request.keeps, ...request.leaves]) {
-      if (!kinds[kind]) problems.push(`${request.name}: no step uses "${kind}"`);
+      if (!kinds[kind]) problems.push(`${request.name}: no step uses "${kind}"; check the spelling, or add it to "kinds"`);
     }
     for (const kind of request.keeps) if (kinds[kind] && !request.ends.includes(kind)) problems.push(`${request.name}: keeps "${kind}", so list it in "ends" as well`);
     // What a request ends is policy, so somebody has to say it for every kind.
     const revokes = request.ends.length || request.steps.some((s) => ["replace", "disable-user", "delete-user"].includes(s.op));
     const silent = Object.keys(kinds).filter((k) => ![...request.ends, ...request.leaves].includes(k));
-    if (revokes && silent.length) problems.push(`${request.name}: say for each of ${silent.join(", ")} whether it belongs in "ends" or, with the reason, in "leaves"`);
+    if (revokes && silent.length) problems.push(`${request.name}: say for each of ${silent.join(", ")} whether it belongs in "ends" or, with the reason, in "leaves": { ${silent.map((k) => `"${k}": "…"`).join(", ")} }`);
   }
   for (const kind of Object.values(kinds)) if (kind.kv && kind.single) problems.push(`${kind.name}: "replace" on a kv kind is not supported`);
   if (problems.length) throw new MapError(problems.join("\n"));
@@ -85,12 +101,17 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
     user: "on",
     ended: [], // "id>kind": a finished revocation was meant to end id, and every row of that kind resting on it
     spent: [], // one-time ids a successful request used
+    banned: false, // a request that disabled or deleted the account has answered
+    ties: {}, // id -> the row it carries a copy of, such as a session with the hash of the password; it works while that row is there
     off: [], // kinds that may no longer exist, since the account was disabled
     seen: Object.keys(kinds).map((k) => `${k}#0`),
-    procs: names.map(() => ({ pc: 0, tx: false, ins: {}, del: [], user: null, locks: [], proofs: [], before: null, wrote: false, scan: null, end: null })),
+    procs: names.map(() => ({ pc: 0, tx: false, ins: {}, del: [], user: null, locks: [], proofs: [], loaded: null, before: null, wrote: false, scan: null, end: null })),
     bad: [], // the problems in this very state; not part of its identity
   };
 
+  for (const { name, tied_to: other } of Object.values(kinds)) if (other) start.ties[`${name}#0`] = `${other}#0`;
+
+  const works = (s, rows, id) => !s.ties[id] || Boolean(rows[s.ties[id]]);
   const visible = (s, p) => {
     const rows = { ...s.db, ...p.ins };
     for (const id of p.del) delete rows[id];
@@ -120,19 +141,23 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
         else s.spent.push(id);
       }
     }
+    const shuts = program.steps.some((step) => step.op === "disable-user" || step.op === "delete-user");
+    if (shuts && how === "ok") s.banned = true;
     if (program.ends.length && (how === "ok" || p.wrote)) {
       const kept = p.proofs.filter((id) => program.keeps.includes(row(id)));
       const own = (id) => id.endsWith(`#${i + 1}`);
       const ended = p.before.filter((id) => program.ends.includes(row(id)) && !kept.includes(id) && !own(id));
       for (const id of Object.keys(s.db)) if (own(id) || kept.includes(id)) s.db[id] = s.db[id].filter((b) => !ended.includes(b) || s.ended.includes(`${b}>${row(id)}`)); // unless another request ended b first
       s.ended = [...new Set([...s.ended, ...ended.flatMap((id) => program.ends.map((kind) => `${id}>${kind}`))])].sort();
-      if (program.steps.some((step) => step.op === "disable-user" || step.op === "delete-user")) s.off = [...new Set([...s.off, ...program.ends])].sort();
+      if (shuts) s.off = [...new Set([...s.off, ...program.ends])].sort();
     }
     Object.assign(p, { end: how, proofs: [], before: null, scan: null });
   }
 
   function check(s) {
+    if (s.banned && s.user === "on") s.bad.push({ rule: "ban-undone", what: "" });
     for (const [id, basis] of Object.entries(s.db)) {
+      if (!works(s, s.db, id)) continue;
       const cause = basis.find((b) => s.ended.includes(`${b}>${row(id)}`));
       if (s.off.includes(row(id))) s.bad.push({ rule: "alive-after-disable", what: id });
       else if (s.ended.includes(`${id}>${row(id)}`)) s.bad.push({ rule: "survives", what: id });
@@ -144,15 +169,23 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
   }
 
   /** The statement has its locks. Apply it, commit it when no transaction is open, go to the next. */
-  function apply(s, i, step, { insert, remove = [], user, proof } = {}) {
+  function apply(s, i, step, { insert, restore = [], remove = [], user, proof } = {}) {
     const p = s.procs[i];
+    // What an ORM keeps of the row it loaded, to write it back later.
+    if (!p.loaded && programs[i].steps.some((t) => t.op === "write-back") && LOOKS.includes(step.op) && (!step.kind || kinds[step.kind].on === "user")) {
+      p.loaded = Object.keys(visible(s, p)).filter((id) => kinds[row(id)].on === "user");
+    }
     const kv = step.kind && kinds[step.kind].kv;
     const target = kv ? { ins: s.db, del: null } : p;
     if (insert) {
       const basis = [...p.proofs].sort();
+      const other = kinds[step.kind].tied_to;
+      const carried = other && (p.proofs.find((id) => row(id) === other) ?? ofKind(visible(s, p), other)[0]);
+      if (carried) s.ties[insert] = carried;
       target.ins[insert] = basis;
       if (kv && !s.seen.includes(insert)) s.seen.push(insert);
     }
+    for (const id of restore) p.del = p.del.filter((gone) => gone !== id), p.ins[id] = s.db[id] ?? [];
     for (const id of remove) kv ? delete s.db[id] : p.del.push(id);
     if (proof && !p.proofs.includes(proof)) p.proofs.push(proof);
     if (user) p.user = user;
@@ -182,7 +215,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
     };
     const refuse = (why) => fork((c) => (finish(c, i, "refused"), `${step.text}: ${why}, refused`));
     // Dying matters only when something is already committed; otherwise it is a plain rollback.
-    if (crashes && p.wrote) yield fork((c) => (finish(c, i, "died"), "the server dies or the request fails here"));
+    if (crashes && p.wrote) yield fork((c) => (finish(c, i, "died"), DIES));
 
     const rows = visible(s, p);
     const user = userSeen(s, p);
@@ -193,17 +226,13 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
       case "begin": case "commit": return yield fork(done());
       case "check-user": return yield user === "on" ? fork(done()) : refuse("the account is off");
       case "read": {
-        const found = ofKind(rows, step.kind);
+        const found = ofKind(rows, step.kind).filter((id) => works(s, rows, id));
         if (!found.length) return yield refuse("not found");
         for (const id of found) yield fork((c) => (apply(c, i, step, { proof: id }), found.length > 1 ? `${step.text} (${label(id)})` : step.text));
         return;
       }
       case "check":
-        if (!proof) throw new MapError(`${programs[i].name}: "${step.text}" comes before any "read ${step.kind}"`);
-        if (!step.mode) return yield rows[proof] ? fork(done()) : refuse("no longer there");
-        break;
-      case "delete-one":
-        if (!proof) throw new MapError(`${programs[i].name}: "${step.text}" comes before any "read ${step.kind}"`);
+        if (!step.mode) return yield rows[proof] && works(s, rows, proof) ? fork(done()) : refuse("no longer there");
     }
 
     // The rest take row locks: find the rows in a snapshot, then lock them one at a time.
@@ -211,7 +240,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
     let scan = p.scan;
     if (!scan) {
       if (step.op === "use" && !proof) {
-        const found = ofKind(rows, step.kind);
+        const found = ofKind(rows, step.kind).filter((id) => works(s, rows, id));
         if (!found.length) return yield refuse("not found");
         for (const id of found) yield* lockStep(id);
         return;
@@ -222,7 +251,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
 
     function targets(own) {
       switch (step.op) {
-        case "lock-user": case "disable-user": return [["user", step.mode ?? "NKU"]];
+        case "lock-user": case "disable-user": case "write-back": return [["user", step.mode ?? "NKU"]];
         case "delete-user": return [["user", "U"]];
         case "insert": return kv ? [] : [["user", "KS"]];
         case "use": return kv ? [] : [[slot(own), "U"]];
@@ -260,12 +289,20 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
         case "delete-user": return act({ user: "gone", remove: Object.keys(now).filter((r) => !kinds[row(r)].kv) });
         case "insert": return user === "gone" && !kv ? refuse("no such user") : act({ insert: mine });
         case "use": return now[id] ? act({ remove: [id] }) : refuse("already gone");
-        case "check": return now[id] ? act() : refuse("no longer there");
+        case "check": return now[id] && works(s, now, id) ? act() : refuse("no longer there");
         case "delete-one": return act({ remove: now[id] ? [id] : [] });
         case "replace":
           if (user === "gone") return refuse("no such user");
           if (step.cas && !now[id]) return refuse("it changed meanwhile");
           return act({ insert: mine, remove: ofKind(now, step.kind) });
+        case "write-back": {
+          if (user === "gone" && !step.upsert) return act(); // the UPDATE matches no row, and few look at that
+          // Its own changes are in the object it saves. Everything else in it is as old as the read.
+          const own = programs[i].steps.slice(0, p.pc).filter((t) => t.op === "replace").map((t) => t.kind);
+          const restore = p.loaded.filter((r) => !own.includes(row(r)));
+          const stale = Object.keys(now).filter((r) => kinds[row(r)].on === "user" && !own.includes(row(r)) && !restore.includes(r));
+          return act({ user: "on", restore, remove: stale });
+        }
         case "delete":
           // Rows that appeared after the statement began are not deleted.
           return act({ remove: kv ? ofKind(now, step.kind).filter((r) => !(step.other && p.proofs.includes(r)))
@@ -299,10 +336,11 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
           following.push(after);
           for (const { rule, what, cause } of after.bad) {
             const id = `${rule} ${what && row(what)}`;
-            if (found.has(id)) continue;
+            // An order that needs no crash says more than a shorter one that does.
+            const died = after.procs.some((q) => q.end === "died");
+            if (found.has(id) && (died || !found.get(id).died)) continue;
             const trace = [];
             for (let k = key; seen.get(k); k = seen.get(k).from) if (seen.get(k).line) trace.unshift(seen.get(k).line);
-            const died = after.procs.some((q) => q.end !== "ok" && q.end && q.wrote);
             found.set(id, { requests: names, rule, kind: what && row(what), text: explain(rule, what, cause), died, trace });
           }
         }
@@ -315,6 +353,7 @@ export function explore({ kinds, requests }, names, { crashes = true } = {}) {
     if (rule === "survives") return `${label(what)} is still valid after a request that should have ended it`;
     if (rule === "opened-late") return `${label(what)} is valid, but it rests on ${label(cause)}, which has since been ended`;
     if (rule === "alive-after-disable") return `${label(what)} is valid although the account is off`;
+    if (rule === "ban-undone") return "the account works again although a request that disabled or deleted it has answered";
     if (rule === "used-twice") return `two requests both succeeded with ${label(what)}`;
     return "the requests wait for each other; the database fails one of them";
   }
@@ -332,6 +371,7 @@ export function provenKinds({ kinds, requests }) {
   const tied = (a, b) => all.some((r) => r.ends.includes(a) && r.ends.includes(b));
   const why = {};
   const drop = (names, reason) => { for (const k of names) if (ended.includes(k)) why[k] ??= reason; };
+  drop(ended.filter((k) => kinds[k].tied_to), "refused on use, not deleted, and the proof is about deleting");
   drop(ended.filter((k) => kinds[k].kv), "kept outside the database, where the row lock does not reach");
   const covered = () => ended.filter((k) => !why[k]);
   for (let before = -1; before !== Object.keys(why).length;) {
@@ -380,6 +420,7 @@ export function followsRule(request, covered, tied, pairs = []) {
   for (const step of request.steps) {
     const { op, kind } = step;
     if (done) return broken(ends, `"${step.text}" comes after the transaction that ends access`);
+    if (op === "write-back") return broken(covered, `"${step.text}" also saves what it did not mean to change`);
     if (op === "delete-user") return broken(covered, "the proof does not know \"delete user\"");
     if (op === "read" && seen.has(kind)) return broken(covered, `reads ${kind} twice, and "check ${kind}" does not say which of the two it looks at`);
     // Dying after this step, the request has changed the password without ending the rest.
@@ -437,7 +478,9 @@ export function checkMap(map, { requests = 2 } = {}) {
   const problems = [];
   const cut = [];
   let states = 0;
-  const known = (names, p) => problems.some((q) => q.rule === p.rule && q.kind === p.kind && q.requests.every((n) => names.includes(n)) && q.requests.length < names.length);
+  const stuck = [];
+  // What a smaller group shows only with a crash is still news when a larger one shows it without.
+  const known = (names, p) => problems.some((q) => (p.died || !q.died) && q.rule === p.rule && q.kind === p.kind && q.requests.every((n) => names.includes(n)) && q.requests.length < names.length);
   const combos = (n, from = 0) => (n === 0 ? [[]] : names.slice(from).flatMap((name, k) => combos(n - 1, from + k).map((rest) => [name, ...rest])));
   for (let n = 1; n <= requests; n++) {
     for (const combo of combos(n)) {
@@ -445,21 +488,40 @@ export function checkMap(map, { requests = 2 } = {}) {
       states += result.states;
       if (result.cut) cut.push(combo);
       // A request that cannot succeed by itself was copied wrong, and would hide every race it takes part in.
-      if (n === 1 && result.neverOk.length) throw new MapError(`${combo[0]}: never succeeds, even alone; check its steps against the code`);
+      if (n === 1 && result.neverOk.length) stuck.push(`${combo[0]}: never succeeds, even alone; check its steps against the code`);
       problems.push(...result.problems.filter((p) => !known(combo, p)));
     }
+    if (stuck.length) throw new MapError(stuck.join("\n"));
   }
-  return { problems, states, cut, proven: provenKinds(parsed) };
+  // A pair may have shown without a crash what one request alone shows only with one.
+  const kept = problems.filter((p) => !p.died || !problems.some((q) => !q.died && q.rule === p.rule && q.kind === p.kind && p.requests.every((n) => q.requests.includes(n))));
+  for (const p of kept) {
+    const [only] = p.requests.map((n) => parsed.requests[n]);
+    p.forgotten = p.rule === "survives" && !p.died && p.requests.length === 1 && !only.steps.some((s) => s.kind === p.kind && ["delete", "replace", "use", "delete-one"].includes(s.op));
+  }
+  const order = (p) => (p.forgotten ? 0 : p.died ? 2 : 1);
+  return { problems: kept.sort((a, b) => order(a) - order(b)), states, cut, proven: provenKinds(parsed) };
 }
 
 function print({ problems, states, cut, proven }, requests) {
-  problems.forEach((p, i) => {
+  // One line for each request that forgets something, and one entry for each missing transaction, not one per kind.
+  const diesIn = (p) => p.trace.find((t) => t.step === DIES).request.replace(/ \(\d+\)$/, "");
+  const groups = new Map();
+  for (const p of problems) {
+    const key = p.forgotten ? `forgets ${p.requests[0]}` : p.died ? `dies ${diesIn(p)}` : `order ${groups.size}`;
+    groups.set(key, [...(groups.get(key) ?? []), p]);
+  }
+  [...groups.values()].forEach((group, i) => {
+    const [p] = group;
+    const kinds = [...new Set(group.map((q) => q.kind).filter(Boolean))].join(", ");
+    if (p.forgotten) return console.log(`\n${i + 1}. ${p.requests[0]}, on its own\n   No step of it ends: ${kinds}.`);
     const where = p.requests.length === 1 ? `${p.requests[0]}, on its own` : p.requests.join(" + ");
-    console.log(`\n${i + 1}. ${where}${p.died ? ", when the server dies halfway" : ""}\n   ${p.text[0].toUpperCase()}${p.text.slice(1)}.`);
+    console.log(`\n${i + 1}. ${p.died ? `${diesIn(p)}, only if it dies between two commits` : where}\n   ${p.text[0].toUpperCase()}${p.text.slice(1)}.`);
+    if (group.length > 1) console.log(`   The same gap leaves: ${kinds}. The shortest order for ${where}:`);
     const wide = Math.max(...p.trace.map((t) => t.request.length));
     for (const t of p.trace) console.log(`     ${t.request.padEnd(wide)}  ${t.step}${t.at ? `   ${t.at}` : ""}`);
   });
-  console.log(`\n${problems.length ? `${problems.length} candidate problem(s)` : "Nothing found"} in ${states} states.`);
+  console.log(`\n${problems.length ? `${groups.size} candidate problem(s)` : "Nothing found"} in ${states} states.`);
   if (problems.some((p) => p.requests.length === 1)) console.log("Start with the requests that go wrong on their own: correct them in a copy of the map, run it again, and see what is left.");
   if (problems.length) console.log("These are about the map. Reproduce each one against the running code before you report it.");
   if (!problems.length) {

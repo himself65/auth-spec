@@ -20,6 +20,9 @@ d) Where access is checked when it is used. If every request reads the user row 
 
 Then make a table: one row per thing in (a), one column per action in (b), and one for the moment the owner first proves the address, each cell "ended", "kept on purpose" or "forgotten". Forgotten cells need no race at all. They are the most common bug, so list them as candidates now. If nothing is forgotten, say so. Say in one sentence which things from (a) and (b) the app does not have; a missing way to end access, such as no sign-out or no list of devices, belongs in the report. Where it is a product decision (does a password change end API keys?), assume the strict answer for a reset and say that you assumed it.
 
+If the app has teams, roles, invitations, API tokens, share links or staff accounts, make a second table: one row for everything somebody hands out or starts (invitation, pending transfer, scheduled job, token, a role stored in a token or a session, a session in which staff act as somebody else), one column for each way that person's right ends: role lowered, removed from the team, disabled or deleted. Fill it in by running the app, with a control in which nothing ended. Then ask three questions that need no ending: can somebody give a role above their own, what can the weakest token do to its maker's account, and who can become the first user? These cells need no TLA+ model.
+Last, log the SQL of a sign-in, a refresh and a profile change. A save that writes the whole user row from an old copy can undo a reset, a ban or a demotion that answered "done".
+
 STEP 2. WRITE THE TLA+ MODEL
 One action per SQL statement, copied from the code as it IS, with file:line in a comment. Model one user and all the requests from step 1 together; split them only if TLC takes minutes. Start from the file below, which runs as it stands. Keep the part "How the database behaves", and replace the requests and the rules with yours, one request at a time.
 
