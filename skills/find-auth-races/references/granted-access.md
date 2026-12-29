@@ -60,6 +60,12 @@ Each cell that should say "refused" goes into [reproduce.md](reproduce.md) as a 
 
 **When they overlap**: the invitation is being sent while its sender is being removed. This fits the flow map, with the leaver as the one user: `invite` is `read membership`, `insert invitation`; `remove` is `delete invitation`, `delete membership` and has both in `ends`. Two owners who remove each other at the same moment do not fit it: send both requests at once, repeat, and count how often nobody is left.
 
+## A ban that does not hold
+
+The same script finds it, with other entries. `make` is empty, the ending is "suspended", and `use` is a way back: accept a new invitation, start the trial, let the sync run, sign in when the account is stored as `Ann@Example.com`. Two controls: nothing ended, and suspended and then lifted. Both must say `WORKS`. The second also finds a fix that keeps the person out for ever.
+
+[examples/suspended-account](https://github.com/himself65/auth-spec/tree/main/examples/suspended-account) shows three of these in an app of under 80 lines.
+
 ## Finding or decision?
 
 - **What could the leaver have done the day before?** They could have copied the data or added a second account. Say so. What counts is what is new: access after the owner was told it had ended, or a loss that happens only afterwards. This usually lowers the severity.
