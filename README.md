@@ -44,13 +44,34 @@ Writing auth yourself helps you understand how it actually works — password ha
 | [find-auth-races](skills/find-auth-races/) | Find login bugs that reading the code misses, such as access that outlives a password reset, and prove them against your running app | Any language; PostgreSQL |
 | [security-best-practice](skills/security-best-practice/) | Audit and harden your auth code against OWASP top 10 and common security pitfalls | All |
 
+## See it for yourself
+
+Four attacks on a small login system with a real PostgreSQL, before and after the fix. You need Node, and it takes about 15 seconds:
+
+```bash
+git clone https://github.com/himself65/auth-spec
+cd auth-spec/examples/stolen-password
+npm ci
+npm test
+```
+
+```
+before.mjs
+  BROKEN   API key made before the reset: the key still opens the account
+  BROKEN   Change-email link asked for before the reset: the thief owns the account, the owner is locked out
+  BROKEN   Signing in while the owner resets: the thief is still in after 10 of 10 resets
+  BROKEN   200 guesses at a code at the same moment: 200 guesses were checked; the limit is 5
+```
+
+[examples/stolen-password](examples/stolen-password/) explains each one.
+
 ## Test your own login system
 
 With the plugin installed, ask your agent:
 
 > Use find-auth-races on this repository. Can anyone stay in an account after a password reset or a ban?
 
-It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with a test for each. Your app's code is not changed to run the tests.
+It copies your sign-in, reset and ban code into a short list of SQL steps, a small program tries every order in which they can overlap, and each suspicious order is then run against your app and a throwaway database. You get only what was reproduced, with one command that shows each bug before the fix and its absence after it. Your app's code is not changed to run the tests.
 
 It starts with a table that needs no overlap at all: for each thing that opens an account, does a reset, a password change and a ban end it? For rules that a list of steps cannot express, such as skipping two-step verification or a password planted by somebody who signed up with your address, it has a [TLA+ template](skills/find-auth-races/references/tla.md).
 

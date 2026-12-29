@@ -86,6 +86,19 @@ Read [references/reproduce.md](references/reproduce.md). In short: start the app
 
 Sort by what an attacker gets. For each finding: what the attacker does and gains, in one or two plain sentences; the order of events; `file:line` of the statement that has to change; the test that shows it and its output; how wide the window is, measured where you can: run the pair many times without gates and count ([how](references/reproduce.md#how-wide-is-the-window)). State what they need first: a finding that needs the current password or an open session is less than one that needs nothing, but surviving a reset is the reason resets exist.
 
+### Hand over something they can run
+
+Nobody has to believe a model, or you. Whoever reviews the finding or merges the fix must be able to see it happen without reading TLA+:
+
+- **One command**, run from a fresh checkout, that starts its own throwaway database, or says exactly which one it needs. Put the reproduction, any gates and the seed in one folder, and give the command in the report.
+- **It prints what the attacker gets**, in plain words, not only a failed assertion: `the old API key still opens the account`.
+- **It shows both sides**: the controls pass, the attack works on the code as it is, and it stops working with the fix. If you were not asked to fix, make the fix in a **copy** of the app, say that it is a copy, and offer it as a patch.
+- **Say what it cannot show.** If it holds a request with a gate, say so in the output, next to how often it happened without one.
+
+Run that command yourself from a clean copy, and paste its real output into the report and the pull request. Then take the fix out once more and see it fail. If a finding has no such command, call it unconfirmed.
+
+### Decisions
+
 Keep apart what reproduces but is a decision for the user: a session from before a ban that works again once the ban is lifted, or a new device that needs no recent sign-in. Say what happens and what each answer would cost. Do not count it as a bug.
 
 Say when one fix makes another finding worse. If the sign-in link skips the second step, closing it may also close the owner's only way back after a thief has changed the phone.
@@ -103,6 +116,6 @@ Most of these have one cause and one cure: **every write that opens the account 
 5. Do slow work such as password hashing before the transaction, never while holding the lock.
 6. For sessions in Redis or a JWT, no database lock helps by itself: store a version on the user row, copy it into the session, and compare it on every use.
 
-Always lock in the same order, or the cure is a deadlock. Update the map, run step 2 again until it finds nothing you have not explained, and keep the reproductions as regression tests: they must fail without the fix.
+Always lock in the same order, or the cure is a deadlock. Update the map, run step 2 again until it finds nothing you have not explained, and keep the reproductions as regression tests: they must fail without the fix. The pull request gives the command, its output before and its output after. The model is for finding the order of events; the command is what convinces a reviewer.
 
 If they are installed, the `create-auth` skill has these flows written out for several stacks, and `security-best-practice` covers what goes wrong in a single request: password storage, cookies, OAuth checks, enumeration.

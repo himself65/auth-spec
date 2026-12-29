@@ -231,7 +231,8 @@ Start with one line: how many confirmed, ruled out, unconfirmed, and how many ar
 - what the attacker needs, does and gets, in plain words
 - the order of events
 - file:line of the statement to change
-- the test and its real output, and how often it happened without the holds
+- one command that shows it: from a fresh checkout, on a throwaway database, it prints in plain words what the attacker gets, with the controls next to it. Run it yourself from a clean copy and paste the real output. A finding without such a command is unconfirmed
+- how often it happened without the holds
 Then what reproduces but is my decision, not counted as a bug: for example a session from before a ban that works again once the ban is lifted, or, in an app that never asks for a recent sign-in, a new device added from an old session. Say what happens and what each answer would cost.
 After that, briefly: the table from step 1, ruled out and why, what you assumed, and what the model leaves out. Be exact about what was shown. TLC tried every order for the few requests in the model. It checks the model, not the code, and it says nothing about password hashing, cookies, CSRF or rate limits.
 
@@ -241,6 +242,6 @@ Then stop and ask me whether to fix. The usual cure, if I say yes:
 - Spend one-time things in one conditional statement, and stop when it matches no row.
 - Do slow work such as password hashing before the transaction.
 - For JWTs or sessions in Redis, keep a version number on the user row, copy it into the session, and compare it on every use.
-After a fix, update the model, run it again, and show that the failing tests now pass.
+After a fix, update the model, run it again, and show that the failing tests now pass. Give me the same command with its output before and after the fix, so that a reviewer can see it without reading TLA+. Take the fix out once more and show that it fails again.
 
 Start with step 1 now.
